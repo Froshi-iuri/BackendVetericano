@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 import requests
 from django.conf import settings
 from django.db import IntegrityError, connection, connections, transaction
-from django.db.models import Count, F, Max, Q
+from django.db.models import Count, Exists, F, Max, OuterRef, Q
 from django.utils import timezone
 from django.utils.crypto import constant_time_compare
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -820,6 +820,8 @@ def _asignar_al_terminar(triaje, *, duplicados_comprobados):
     carga = calcular_carga_veterinarios(id_peticion=peticion.pk, solo_sede=True)
     elegibles = [v for v in carga['veterinarios'] if not v['saturado'] and v['id_veterinario'] in bloqueados]
     if not elegibles:
+        triaje.resultado_raw['asignacion_espera_cupo'] = True
+        triaje.save(update_fields=['resultado_raw'])
         tipo = 'SIN_VETERINARIO'
         if not NotificacionPeticion.objects.filter(id_peticion=peticion, tipo=tipo).exists():
             avisos = crear_notificaciones_peticion_usuarios(
@@ -863,6 +865,32 @@ def _asignar_al_terminar(triaje, *, duplicados_comprobados):
     triaje.veterinario_asignado_decision_id = vet.pk
     triaje.save(update_fields=['veterinario_recomendado', 'justificacion_recomendacion', 'decision_veterinario',
                                'decision_veterinario_observacion', 'veterinario_asignado_decision_id'])
+
+
+def recuperar_asignaciones_sin_cupo(limite):
+    """Reevalúa esperas acreditadas sin repetir el análisis ni el envío a IA."""
+    if not settings.TRIAJE_ASIGNACION_AUTOMATICA:
+        return
+    # Compatibilidad con resultados anteriores al marcador. Un aviso de una versión
+    # anterior nunca acredita que la detección del triaje vigente haya terminado.
+    aviso_vigente = NotificacionPeticion.objects.filter(
+        tipo='SIN_VETERINARIO', id_peticion_id=OuterRef('peticion_id'),
+        fecha_creacion__gte=OuterRef('fecha_actualizacion'),
+    )
+    pendientes = TriajePeticion.objects.filter(
+        Q(resultado_raw__asignacion_espera_cupo=True) | Exists(aviso_vigente),
+        peticion__asignado_a__isnull=True,
+        decision_veterinario=TriajePeticion.DECISION_PENDIENTE,
+        estado_analisis__in=(TriajePeticion.ANALISIS_COMPLETADO, TriajePeticion.ANALISIS_PARCIAL),
+    )
+    ids = list(pendientes.order_by('fecha_actualizacion', 'pk').values_list('pk', flat=True)[:limite])
+    for pk in ids:
+        with transaction.atomic():
+            triaje = _select_for_update_qs(TriajePeticion.objects.filter(pk=pk)).first()
+            if triaje and pendientes.filter(pk=pk).exists():
+                _asignar_al_terminar(triaje, duplicados_comprobados=True)
+                # Rotar también los casos sin cupo para dar turno a las demás sedes.
+                triaje.save(update_fields=['fecha_actualizacion'])
 
 
 def reanudar_asignacion_tras_revision(*peticiones):
@@ -1685,6 +1713,7 @@ def recuperar_trabajos_interrumpidos(
             recuperados_fallo_ia += 1
 
     res_reintentos = procesar_reintentos_pendientes(limite=limite)
+    recuperar_asignaciones_sin_cupo(max(1, min(100, int(limite))))
     return {
         **res_reintentos,
         'recuperados_lease': recuperados_lease,
@@ -1811,7 +1840,8 @@ def registrar_resultado_triaje(id_peticion: int, datos: Dict[str, Any]) -> Triaj
     else:
         resultado_raw = {
             k: v for k, v in resultado_raw.items()
-            if k not in ('escenario_demo', 'foto_duplicados_demo', 'imagen_sintetica_demo')
+            if k not in ('escenario_demo', 'foto_duplicados_demo', 'imagen_sintetica_demo',
+                         'asignacion_espera_cupo', 'asignacion_espera_revision')
         }
     ia_raw = resultado_raw.get('ia') if isinstance(resultado_raw.get('ia'), dict) else {}
 
