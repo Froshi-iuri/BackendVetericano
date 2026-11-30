@@ -711,7 +711,11 @@ class DashboardJuridicoView(APIView):
             nombre = item['id_estado__nombre'] or 'Sin Estado'
             distribucion_estados[nombre] = item['total']
 
-        # Conteo agrupado estandarizado para frontend
+        # Conteo agrupado estandarizado para frontend. La MISMA regla se aplica por veterinario (sección 2):
+        # duplicadas aparte; finalizadas; en proceso (incluye "observación", igual que el reporte del
+        # Super Administrador y el Dashboard Veterinario); el resto, pendientes.
+        TERMINOS_FINALIZADA = ['atendid', 'finaliz', 'cerrad', 'alta', 'resuelt']
+        TERMINOS_EN_PROCESO = ['proceso', 'atenci', 'curso', 'tratam', 'observ']
         pendientes_count = 0
         en_proceso_count = 0
         finalizadas_count = 0
@@ -719,9 +723,9 @@ class DashboardJuridicoView(APIView):
             est_low = est_nom.lower()
             if 'duplicad' in est_low:
                 continue
-            if any(term in est_low for term in ['atendid', 'finaliz', 'cerrad', 'alta', 'resuelt']):
+            if any(term in est_low for term in TERMINOS_FINALIZADA):
                 finalizadas_count += cant
-            elif any(term in est_low for term in ['proceso', 'atenci', 'curso', 'tratam']):
+            elif any(term in est_low for term in TERMINOS_EN_PROCESO):
                 en_proceso_count += cant
             else:
                 pendientes_count += cant
@@ -739,50 +743,86 @@ class DashboardJuridicoView(APIView):
         }
 
         # ----------------------------------------------------
-        # 2. MÉTRICAS DE VETERINARIOS (id_rol = 3)
+        # 2. MÉTRICAS POR PROFESIONAL
         # ----------------------------------------------------
+        # Se listan los veterinarios activos (rol 3) y, además, cualquier usuario que tenga peticiones
+        # asignadas o consultas clínicas guardadas (p. ej. veterinarios inactivos o cuentas de otro rol),
+        # para que ninguna asignación ni atención quede fuera del rendimiento individual. Se usan
+        # EXISTS y subconsultas correlacionadas: no añaden JOIN, así que no multiplican los conteos.
+        from django.db.models import IntegerField, Subquery
+        from django.db.models.functions import Coalesce
+        from clinica.services.atenciones import queryset_atenciones_validas
+        atenciones_vet = (
+            queryset_atenciones_validas()
+            .filter(veterinario_id=OuterRef('pk'))
+            .order_by()
+            .values('veterinario_id')
+        )
+        campo_estado = 'peticiones_asignadas__id_estado__nombre__icontains'
+
+        def _q_estado(terminos):
+            condicion = Q()
+            for termino in terminos:
+                condicion |= Q(**{campo_estado: termino})
+            return condicion
+
+        q_duplicada = _q_estado(['duplicad'])
         vets_qs = Usuarios.objects.filter(
-            id_rol_id=3,
-            activo=True
+            Q(id_rol_id=3, activo=True)
+            | Exists(Peticiones.objects.filter(asignado_a=OuterRef('pk')))
+            | Exists(atenciones_vet)
         ).annotate(
+            rol_nombre=F('id_rol__nombre_rol'),
+            total_atenciones_clinicas=Coalesce(
+                Subquery(atenciones_vet.annotate(c=Count('id_atencion')).values('c')[:1], output_field=IntegerField()),
+                0,
+            ),
+            total_animales_unicos_atendidos=Coalesce(
+                Subquery(atenciones_vet.annotate(c=Count('animal', distinct=True)).values('c')[:1], output_field=IntegerField()),
+                0,
+            ),
             total_asig=Count('peticiones_asignadas'),
-            pendientes_asig=Count('peticiones_asignadas', filter=(
-                Q(peticiones_asignadas__id_estado__nombre__icontains='pendiente') |
-                Q(peticiones_asignadas__id_estado__nombre__icontains='evalua') |
-                Q(peticiones_asignadas__id_estado__nombre__icontains='asignad') |
-                Q(peticiones_asignadas__id_estado__nombre__icontains='revis')
-            )),
-            en_proceso_asig=Count('peticiones_asignadas', filter=(
-                Q(peticiones_asignadas__id_estado__nombre__icontains='proceso') |
-                Q(peticiones_asignadas__id_estado__nombre__icontains='atenci') |
-                Q(peticiones_asignadas__id_estado__nombre__icontains='curso') |
-                Q(peticiones_asignadas__id_estado__nombre__icontains='tratam')
-            )),
-            finalizadas_asig=Count('peticiones_asignadas', filter=(
-                Q(peticiones_asignadas__id_estado__nombre__icontains='atendid') |
-                Q(peticiones_asignadas__id_estado__nombre__icontains='finaliz') |
-                Q(peticiones_asignadas__id_estado__nombre__icontains='alta') |
-                Q(peticiones_asignadas__id_estado__nombre__icontains='cerrad') |
-                Q(peticiones_asignadas__id_estado__nombre__icontains='resuelt')
-            ))
+            # Misma precedencia que el conteo global: duplicada > finalizada > en proceso > pendiente.
+            duplicadas_asig=Count('peticiones_asignadas', filter=q_duplicada),
+            en_proceso_asig=Count(
+                'peticiones_asignadas',
+                filter=_q_estado(TERMINOS_EN_PROCESO) & ~_q_estado(TERMINOS_FINALIZADA) & ~q_duplicada,
+            ),
+            finalizadas_asig=Count('peticiones_asignadas', filter=_q_estado(TERMINOS_FINALIZADA) & ~q_duplicada),
         ).order_by('-total_asig', 'nombre')
 
         veterinarios_data = []
+        total_asignadas = 0
         for v in vets_qs:
-            tot = v.total_asig
-            fin = v.finalizadas_asig
+            tot = int(v.total_asig or 0)
+            fin = int(v.finalizadas_asig or 0)
+            proc = int(v.en_proceso_asig or 0)
+            dup = int(v.duplicadas_asig or 0)
+            total_asignadas += tot
             pct = round((fin / tot) * 100, 1) if tot > 0 else 0
             if isinstance(pct, float) and pct.is_integer():
                 pct = int(pct)
             veterinarios_data.append({
                 "id_veterinario": v.id_usuario,
                 "nombre_completo": f"{v.nombre} {v.apellido}".strip(),
+                "activo": bool(v.activo),
+                "es_veterinario": v.id_rol_id == 3,
+                "nombre_rol": v.rol_nombre,
                 "total_asignados": tot,
-                "pendientes": v.pendientes_asig,
-                "en_proceso": v.en_proceso_asig,
+                # Igual que el conteo global: lo que no es duplicada, finalizada ni en proceso es pendiente,
+                # por lo que pendientes + en_proceso + finalizadas + duplicadas = total_asignados.
+                "pendientes": max(tot - fin - proc - dup, 0),
+                "en_proceso": proc,
                 "finalizadas": fin,
+                "duplicadas": dup,
                 "porcentaje_completado": pct,
+                "total_atenciones_clinicas": int(v.total_atenciones_clinicas or 0),
+                "total_animales_unicos_atendidos": int(v.total_animales_unicos_atendidos or 0),
             })
+
+        # Peticiones con un profesional asignado (cualquier estado). Como todo usuario con asignaciones
+        # aparece en la lista anterior, la suma es exacta y no requiere otra consulta.
+        peticiones_data["asignadas"] = total_asignadas
 
         # ----------------------------------------------------
         # 3. MÉTRICAS CBA (clinica.Consulta con ingresa_cba=True)
@@ -877,6 +917,11 @@ class DashboardJuridicoView(APIView):
             "veterinarios": veterinarios_data,
             "casosVeterinarios": veterinarios_data,
             "cba": cba_data,
+            "atenciones_clinicas": {
+                # Todo profesional con consultas guardadas aparece en la lista: la suma es el total global.
+                "alcance": "todos_los_profesionales",
+                "total_atenciones_clinicas": sum(v["total_atenciones_clinicas"] for v in veterinarios_data),
+            },
         }, status=status.HTTP_200_OK)
 
 

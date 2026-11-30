@@ -962,6 +962,35 @@ def _obtener_filtro_casos_atendidos() -> Q:
     )
 
 
+def _filtrar_atenciones_reportes(queryset, query_params):
+    """
+    Aplica a ``atencion_clinica`` los mismos filtros de fecha y veterinario de los reportes
+    (fecha sobre ``fecha_inicio``). Los formatos ya fueron validados por
+    ``_aplicar_filtros_reportes_peticiones``; los filtros de estado de petición no aplican.
+    """
+    params = query_params or {}
+    fecha_raw = (params.get('fecha') or '').strip()
+    fecha = parse_date(fecha_raw) if fecha_raw else None
+    if fecha:
+        queryset = queryset.filter(fecha_inicio__date=fecha)
+    desde_raw = (params.get('fecha_desde') or params.get('fecha_inicio') or '').strip()
+    if desde_raw and parse_date(desde_raw):
+        queryset = queryset.filter(fecha_inicio__date__gte=parse_date(desde_raw))
+    hasta_raw = (params.get('fecha_hasta') or params.get('fecha_fin') or '').strip()
+    if hasta_raw and parse_date(hasta_raw):
+        queryset = queryset.filter(fecha_inicio__date__lte=parse_date(hasta_raw))
+    vet_raw = str(
+        params.get('veterinario')
+        or params.get('asignado_a')
+        or params.get('id_veterinario')
+        or params.get('veterinario_asignado')
+        or ''
+    ).strip()
+    if vet_raw.isdigit():
+        queryset = queryset.filter(veterinario_id=int(vet_raw))
+    return queryset
+
+
 def _aplicar_filtros_reportes_peticiones(queryset, query_params):
     """
     Aplica filtros opcionales por fecha (fecha, fecha_desde, fecha_hasta),
@@ -1287,6 +1316,33 @@ class SuperAdminReporteEstadisticasView(APIView):
                 'porcentaje_atencion': round((atend_v / tot_v) * 100, 2) if tot_v > 0 else 0.0,
             })
 
+        # Atenciones clínicas reales (tabla atencion_clinica). Concepto distinto de
+        # casos_atendidos (peticiones): no se modifica el significado de los indicadores previos.
+        from clinica.services.atenciones import (
+            agregados_atenciones,
+            estadisticas_por_veterinario,
+            queryset_atenciones_validas,
+        )
+        atenciones_qs = _filtrar_atenciones_reportes(queryset_atenciones_validas(), query_params)
+        resumen_atenciones = atenciones_qs.aggregate(**agregados_atenciones())
+        atenciones_por_vet = estadisticas_por_veterinario(atenciones_qs)
+        sin_atenciones = {clave: 0 for clave in resumen_atenciones}
+        for item_vet in por_veterinario:
+            item_vet.update(atenciones_por_vet.get(item_vet['id_veterinario'], sin_atenciones))
+
+        atenciones_por_veterinario = []
+        for u in (
+            Usuarios.objects.filter(id_usuario__in=list(atenciones_por_vet.keys()))
+            .values('id_usuario', 'nombre', 'apellido', 'email')
+        ):
+            atenciones_por_veterinario.append({
+                'id_veterinario': u['id_usuario'],
+                'nombre_completo': f"{u['nombre'] or ''} {u['apellido'] or ''}".strip(),
+                'email': u['email'],
+                **atenciones_por_vet[u['id_usuario']],
+            })
+        atenciones_por_veterinario.sort(key=lambda x: (-x['total_atenciones_clinicas'], x['nombre_completo']))
+
         # Resumen de usuarios y roles
         total_usuarios = Usuarios.objects.count()
         usuarios_activos = Usuarios.objects.filter(activo=True).count()
@@ -1350,6 +1406,10 @@ class SuperAdminReporteEstadisticasView(APIView):
                 'por_tipo': por_tipo,
                 'por_prioridad': por_prioridad,
                 'por_veterinario': por_veterinario,
+                'total_atenciones_clinicas': resumen_atenciones['total_atenciones_clinicas'],
+                'total_animales_unicos_atendidos': resumen_atenciones['total_animales_unicos_atendidos'],
+                'resumen_atenciones_clinicas': resumen_atenciones,
+                'atenciones_por_veterinario': atenciones_por_veterinario,
                 'usuarios': {
                     'total_usuarios': total_usuarios,
                     'activos': usuarios_activos,

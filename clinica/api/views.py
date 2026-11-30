@@ -64,11 +64,87 @@ class HistoriaClinicaViewSet(RestrictDeleteProtectionMixin, viewsets.ModelViewSe
         return queryset
 
 
+def _nombre_veterinario_autenticado(user) -> str:
+    return getattr(user, 'nombre', '') or getattr(user, 'username', '') or ''
+
+
 class ConsultaViewSet(RestrictDeleteProtectionMixin, viewsets.ModelViewSet):
     queryset = Consulta.objects.all()
     serializer_class = ConsultaSerializer
     permission_classes = [PermisoClinica]
     pagination_class = PaginacionOpcional
+
+    def create(self, request, *args, **kwargs):
+        """
+        POST /api/clinica/consultas/
+        Guardar una consulta NUEVA registra exactamente una atención del veterinario autenticado,
+        en la misma transacción. ``clave_atencion`` (opcional) hace idempotente el guardado: si esa
+        clave ya guardó una consulta, se devuelve la existente (200) sin crear otra.
+        Sin clave (Android/legacy) se registra una atención 1:1 con la consulta creada.
+        """
+        from clinica.services import atenciones as servicio_atenciones
+
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        datos_req = request.data if hasattr(request.data, 'get') else {}
+
+        with transaction.atomic():
+            historia = serializer.validated_data['id_historia']
+            clave_atencion, atencion_guardada = servicio_atenciones.buscar_atencion_guardada(
+                veterinario=request.user,
+                clave_atencion=datos_req.get('clave_atencion'),
+                id_animal=historia.id_animal_id,
+            )
+            if atencion_guardada is not None:
+                data = dict(self.get_serializer(atencion_guardada.consulta).data)
+                data['atencion_reutilizada'] = True
+                return Response(data, status=status.HTTP_200_OK)
+
+            # El veterinario responsable proviene exclusivamente del usuario autenticado.
+            evaluacion = serializer.validated_data.get('evaluacion_sistemas')
+            nombre_vet = _nombre_veterinario_autenticado(request.user)
+            if isinstance(evaluacion, dict) or nombre_vet:
+                evaluacion = dict(evaluacion) if isinstance(evaluacion, dict) else {}
+                if nombre_vet:
+                    evaluacion['_veterinario_responsable'] = nombre_vet
+                else:
+                    evaluacion.pop('_veterinario_responsable', None)
+            consulta = serializer.save(evaluacion_sistemas=evaluacion)
+
+            servicio_atenciones.registrar_atencion_de_consulta(
+                veterinario=request.user,
+                consulta=consulta,
+                historia=historia,
+                animal=historia.id_animal,
+                clave=clave_atencion,
+            )
+
+        # Contrato de respuesta sin cambios (ConsultaSerializer): Android y Angular lo consumen tal cual.
+        headers = self.get_success_headers(serializer.data)
+        return Response(serializer.data, status=status.HTTP_201_CREATED, headers=headers)
+
+    def perform_update(self, serializer):
+        """
+        PATCH/PUT /api/clinica/consultas/<id>/
+        Editar una consulta nunca incrementa atenciones. El veterinario responsable registrado
+        no puede ser sustituido por datos enviados desde el cliente.
+        """
+        evaluacion_nueva = serializer.validated_data.get('evaluacion_sistemas')
+        if isinstance(evaluacion_nueva, dict) and '_veterinario_responsable' in evaluacion_nueva:
+            instancia = serializer.instance
+            evaluacion_actual = instancia.evaluacion_sistemas if isinstance(instancia.evaluacion_sistemas, dict) else {}
+            responsable = evaluacion_actual.get('_veterinario_responsable')
+            if not responsable:
+                atencion = getattr(instancia, 'atencion_clinica', None)
+                if atencion is not None:
+                    responsable = _nombre_veterinario_autenticado(atencion.veterinario)
+            if not responsable:
+                responsable = _nombre_veterinario_autenticado(self.request.user)
+            evaluacion_nueva = dict(evaluacion_nueva)
+            evaluacion_nueva['_veterinario_responsable'] = responsable
+            serializer.save(evaluacion_sistemas=evaluacion_nueva)
+            return
+        serializer.save()
 
     def get_queryset(self):
         queryset = super().get_queryset().order_by('-fecha_hora', '-id_consulta')
@@ -421,7 +497,9 @@ class ExpedienteCompletoAPIView(KitErrorHandlingMixin, APIView):
         serializer = ExpedienteCompletoSerializer(data=request.data, context={'request': request})
         if serializer.is_valid():
             result = serializer.save()
-            return Response(result, status=status.HTTP_201_CREATED)
+            # Reintento de una atención ya guardada: se devuelve la consulta existente sin duplicarla.
+            codigo = status.HTTP_200_OK if result.get('atencion_reutilizada') else status.HTTP_201_CREATED
+            return Response(result, status=codigo)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
     @swagger_auto_schema(
@@ -508,13 +586,29 @@ class ExpedienteCompletoAPIView(KitErrorHandlingMixin, APIView):
                 except (ValueError, TypeError):
                     pass
 
-            # Obtener última consulta asociada a la historia clínica única
+            # Obtener última consulta asociada a la historia clínica única.
+            # Editar una consulta existente NUNCA incrementa las atenciones del veterinario.
             consulta = historia.consulta_set.order_by('-fecha_hora').first()
             if not consulta:
+                # Única ruta del PATCH que crea una consulta nueva: registra su atención en esta
+                # misma transacción (si el PATCH falla después, ambas se revierten).
+                from clinica.services import atenciones as servicio_atenciones
+                clave_patch, _ = servicio_atenciones.buscar_atencion_guardada(
+                    veterinario=request.user,
+                    clave_atencion=data.get('clave_atencion'),
+                    id_animal=animal.id_animal,
+                )
                 consulta = Consulta.objects.create(
                     id_historia=historia,
                     motivo_consulta=f"Actualización / Control: {motivo_modificacion}",
                     pronostico=pronostico
+                )
+                servicio_atenciones.registrar_atencion_de_consulta(
+                    veterinario=request.user,
+                    consulta=consulta,
+                    historia=historia,
+                    animal=animal,
+                    clave=clave_patch,
                 )
 
             diag_obj = consulta.diagnostico_set.last()
@@ -844,3 +938,20 @@ class ExpedientePorAnimalAPIView(APIView):
             "consultas_anteriores": consultas_anteriores,
             "historial_modificaciones": historial_modificaciones
         }, status=status.HTTP_200_OK)
+
+
+class AtencionEstadisticasAPIView(APIView):
+    """
+    GET /api/clinica/atenciones/estadisticas/
+
+    Totales del veterinario autenticado calculados sobre ``atencion_clinica`` (solo consultas nuevas guardadas):
+    ``total_atenciones_clinicas`` y ``total_animales_unicos_atendidos``. Solo lectura.
+    """
+    permission_classes = [PermisoClinica]
+
+    def get(self, request, *args, **kwargs):
+        from clinica.services import atenciones as servicio_atenciones
+
+        datos = servicio_atenciones.estadisticas_veterinario(request.user.pk)
+        datos['id_veterinario'] = request.user.pk
+        return Response(datos, status=status.HTTP_200_OK)
