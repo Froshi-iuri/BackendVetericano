@@ -2,6 +2,7 @@ import hmac
 from django.conf import settings
 from rest_framework.authentication import BaseAuthentication
 from rest_framework.exceptions import AuthenticationFailed
+from triaje_ia.services import triaje_django_activo
 
 HEADER_TRIAJE_SERVICE_TOKEN = 'HTTP_X_VETERICANO_TRIAJE_TOKEN'
 
@@ -42,6 +43,8 @@ class TriajeServiceTokenAuthentication(BaseAuthentication):
 
         if not token_enviado:
             return None
+        if triaje_django_activo():
+            raise AuthenticationFailed('La integración interna de n8n está desactivada en modo Django.')
 
         token_esperado = str(getattr(settings, 'TRIAJE_SERVICE_TOKEN', '') or '').strip()
         if not token_esperado:

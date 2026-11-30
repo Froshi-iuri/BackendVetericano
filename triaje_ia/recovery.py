@@ -8,6 +8,7 @@ import threading
 
 from django.conf import settings
 from django.db import connections
+from triaje_ia.services import automatizacion_triaje_activa
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +27,7 @@ _COMANDOS_CLI_EXCLUIDOS = frozenset({
     'shell',
     'dbshell',
     'procesar_reintentos_triaje',
+    'preparar_prueba_webhook_triaje',
     'showmigrations',
     'sqlmigrate',
 })
@@ -43,11 +45,11 @@ def _es_proceso_cli_excluido(argv: list[str] | None = None) -> bool:
     return False
 
 
-def _ejecutar_ciclo_recuperacion() -> None:
+def _ejecutar_ciclo_recuperacion(*, limite=20) -> None:
     from triaje_ia.services import recuperar_trabajos_interrumpidos
 
     try:
-        recuperar_trabajos_interrumpidos(limite=20)
+        recuperar_trabajos_interrumpidos(limite=limite)
     except Exception:
         logger.exception('Error controlado en ciclo automático de recuperación de triaje.')
     finally:
@@ -61,7 +63,7 @@ def _bucle_recuperador() -> None:
     if _STOP_EVENT.wait(2.0):
         return
     while not _STOP_EVENT.is_set():
-        if getattr(settings, 'TRIAJE_N8N_ACTIVO', False):
+        if automatizacion_triaje_activa():
             _ejecutar_ciclo_recuperacion()
         try:
             intervalo = float(getattr(settings, 'TRIAJE_RECOVERY_INTERVAL_SEGUNDOS', 30.0))
@@ -74,14 +76,13 @@ def _bucle_recuperador() -> None:
 
 def iniciar_recuperador_automatico_si_aplica(*, force: bool = False) -> bool:
     """
-    Inicia un único hilo de recuperación periódica por PID cuando
-    TRIAJE_N8N_ACTIVO=True y TRIAJE_RECOVERY_IN_PROCESS=True, evitando
-    duplicados tras fork() o en procesos CLI/reloader padre.
+    Inicia un hilo de recuperación por PID si hay un motor de triaje activo y
+    TRIAJE_RECOVERY_IN_PROCESS=True. Excluye los comandos CLI y el reloader padre.
     """
     global _RECOVERY_THREAD, _STARTED_PID, _ATEXIT_REGISTERED
 
     if not force:
-        if not getattr(settings, 'TRIAJE_N8N_ACTIVO', False):
+        if not automatizacion_triaje_activa():
             return False
         if not getattr(settings, 'TRIAJE_RECOVERY_IN_PROCESS', True):
             return False

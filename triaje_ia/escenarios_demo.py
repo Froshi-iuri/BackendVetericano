@@ -5,6 +5,8 @@ from PIL import Image, ImageDraw
 
 MARCADOR_PRUEBA_TRIAJE = '[PRUEBA-TRIAJE]'
 ESCENARIOS_DEMO = {
+    'critica': '[PRUEBA-TRIAJE] En esta simulación, un perro queda inconsciente tras un impacto '
+               'y se reporta dificultad respiratoria inmediata.',
     'baja': '[PRUEBA-TRIAJE] En esta simulación, un perro sano está alerta y camina con normalidad. '
             'Se solicita un registro preventivo de rutina.',
     'media': '[PRUEBA-TRIAJE] En esta simulación, un perro permanece en un recinto estrecho '

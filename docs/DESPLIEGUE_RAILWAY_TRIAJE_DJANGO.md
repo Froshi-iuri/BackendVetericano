@@ -1,0 +1,33 @@
+# Triaje Django en Railway
+
+El endpoint `POST /api/peticiones/iniciar/` crea el registro de petición y la tarea en la misma transacción. La tabla existente `triaje_peticion` funciona como cola. El recuperador de Django arranca con la aplicación web y reclama tareas con bloqueos breves de PostgreSQL. Cada intento tiene un identificador y un lease. Un reinicio permite recuperar tareas vencidas y reutilizar el resultado de Gemini si alcanzó a guardarse. Si el proceso cae entre la respuesta de Gemini y ese guardado, el intento recuperado puede volver a llamar al proveedor.
+
+Se reutilizan el detector de texto, GPS y DINOv2/dHash, las alertas de duplicados, el historial de asignación, las notificaciones persistentes y la entrega de eventos existente. Django ordena los candidatos por carga activa y antigüedad de su última asignación. Vuelve a comprobar estado, duplicados y cupo bajo bloqueo antes de asignar. El recuperador revisa las esperas de cupo regularmente. Jurídico puede intervenir y conserva la confirmación de la prioridad sugerida.
+
+## Configuración
+
+1. Verificar que estén aplicadas las migraciones existentes de `triaje_ia` hasta `0003`, que PostgreSQL disponga de `pg_trgm` y que el servicio web pueda escribir en las tablas de triaje, historial y notificaciones. El trabajador usa la misma conexión de Django. Mantener las variables y el servicio existentes de DINOv2.
+2. En el servicio web, usar `TRIAJE_DJANGO_ACTIVO=True`, `TRIAJE_N8N_ACTIVO=False` y `TRIAJE_RECOVERY_IN_PROCESS=True`. El Procfile existente arranca Gunicorn y el recuperador arranca dentro de sus procesos. Conservar Railway Serverless desactivado en este servicio para que la cola avance sin tráfico. Si WebSocket corre en otro servicio, configurar allí `TRIAJE_RECOVERY_IN_PROCESS=False`.
+3. Configurar `TRIAJE_ASIGNACION_AUTOMATICA=True` y un valor positivo para `TRIAJE_MAX_CASOS_ACTIVOS_VETERINARIO` acorde con la capacidad operativa. Verificar el estado `Asignada` y las sedes activas. Conservar el intervalo `TRIAJE_RECOVERY_INTERVAL_SEGUNDOS` de 30 segundos o ajustarlo a la latencia operativa deseada.
+4. Reutilizar `GEMINI_API_KEY` y fijar `TRIAJE_GEMINI_MODELO` según la disponibilidad del proyecto, por ejemplo `gemini-3.1-flash-lite`. `TRIAJE_GEMINI_TIMEOUT_SEGUNDOS` controla la espera de lectura. Los parámetros de intentos y backoff conservan sus nombres `TRIAJE_N8N_MAX_REINTENTOS`, `TRIAJE_N8N_BACKOFF_BASE_SEGUNDOS` y `TRIAJE_N8N_BACKOFF_MAX_SEGUNDOS` por compatibilidad. El trabajador también respeta la espera de cuota devuelta por el proveedor.
+5. Con Gemini gratuito, mantener `TRIAJE_GEMINI_PERMITIR_DENUNCIAS_REALES=False`. Las denuncias reales reciben clasificación local y pasan por las reglas de duplicados y asignación. Las pruebas ficticias autorizadas pueden usar Gemini. `TRIAJE_GEMINI_ENVIAR_FOTOS=True` habilita la imagen sintética del escenario de prueba. Para denuncias reales, el análisis externo de texto y fotografías requiere un servicio con el tratamiento de datos aprobado para Vetericano y habilitación explícita de las variables de privacidad. [Condiciones de Gemini](https://aistudio.google.com/docs/terms).
+
+Cuando se permite la visión externa, Django consolida el texto y hasta tres fotografías saneadas en una llamada a Gemini. El límite acota el tamaño del envío y el consumo de cuota. El detector de duplicados mantiene su configuración de imágenes por separado.
+
+Para verificar el visor ciudadano, mantener `DUPLICADOS_CIUDADANO_FOTO_ACTIVA=True` y usar una foto sintética con autorización registrada. La URL derivada encadena difuminado de rostros y redimensionamiento hasta 1280 píxeles. El visor usa esa misma URL autorizada al ampliar.
+
+Puede usarse un servicio Railway separado con inicio `python manage.py procesar_reintentos_triaje --continuo`. En ese caso se configura `TRIAJE_RECOVERY_IN_PROCESS=False` en web y en el trabajador y se comparte la configuración anterior. El servicio separado consume recursos de Railway adicionales. El modo integrado reutiliza el servicio web y las dependencias instaladas de Django. [Planes de Railway](https://docs.railway.com/pricing/plans).
+
+## Cambio de motor y validación
+
+Publicar primero una versión que incluya ambos motores con la configuración actual. Una vez que esa versión esté activa en todas las instancias, cambiar `TRIAJE_DJANGO_ACTIVO=True` y `TRIAJE_N8N_ACTIVO=False` en la misma actualización para conservar el encolado. Django rechaza callbacks de n8n y espera hasta `TRIAJE_ANALISIS_TIMEOUT_SEGUNDOS` para recuperar despachos antiguos sin resultado. Pausar el flujo n8n y conservar su configuración y secretos durante el piloto.
+
+En un entorno aislado radicar casos ficticios de texto e imagen, comprobar los estados en el panel y verificar la notificación persistente y su entrega. Probar un reinicio, un caso bloqueado por duplicado y otro sin cupo que se asigne al cerrar una atención. La clasificación muestra `URGENTE` para situaciones críticas, conforme al catálogo actual.
+
+Para validar con Gemini gratuito en el entorno aislado, radicar una petición con el texto exacto de `ESCENARIOS_DEMO` antes de iniciar el trabajador y ejecutar `python manage.py preparar_prueba_webhook_triaje --id-peticion ID --escenario urgente` con el modo Django activo. El comando existente autoriza la prueba y la deja en cola. Con `TRIAJE_GEMINI_ENVIAR_FOTOS=True` el escenario urgente procesa la imagen sintética.
+
+Con `TRIAJE_GEMINI_DEMOS_AUTOMATICAS=True`, un peticionario puede radicar cualquiera de los textos fijos de `ESCENARIOS_DEMO` sin adjuntar archivos y el trabajador autoriza ese escenario automáticamente. Si se definió `TRIAJE_GEMINI_IDS_PRUEBA_PERMITIDOS`, también se comprueba el ID. Para el caso urgente se envía la ilustración generada por Django cuando `TRIAJE_GEMINI_ENVIAR_FOTOS=True`. Si ese caso lleva un adjunto sintético autorizado para probar DINOv2, usar el comando anterior y su opción `--foto-duplicados-url`. La URL se usa en el detector de duplicados, y Gemini recibe la ilustración fija.
+
+Con `GEMINI_API_KEY` de un proyecto gratuito configurada localmente, ejecutar `python manage.py test triaje_ia.test_worker.GeminiSinteticoRealTests --settings=vetericano.test_settings` con `TRIAJE_PRUEBA_GEMINI_REAL=1`. La prueba envía una descripción fija y una ilustración generada, sin datos de la base.
+
+Para volver a n8n, dejar terminar el trabajo activo de Django, desactivar `TRIAJE_DJANGO_ACTIVO` y reactivar `TRIAJE_N8N_ACTIVO` con el workflow y credenciales anteriores. La cola conserva los trabajos pendientes y los resultados terminales. Retirar n8n después de validar el funcionamiento de Django en Railway y confirmar que no quedan ejecuciones antiguas pendientes.

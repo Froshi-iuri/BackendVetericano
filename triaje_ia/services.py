@@ -420,14 +420,17 @@ def obtener_foto_sanitizada_para_triaje(id_peticion: int, despacho_token: str = 
     fotos_imagenes = [u for u in todas_evidencias if detectar_tipo_archivo(u) == 'imagen']
     if not fotos_imagenes:
         raise TriajeNoEncontradoError(f'La petición #{id_peticion} no tiene fotografías de imagen.')
+    return _descargar_foto_real_sanitizada(fotos_imagenes[0])
 
+
+def _descargar_foto_real_sanitizada(url: str) -> bytes:
     cfg_img = obtener_config_imagen_hash()
     url_validada = validar_url_cloudinary_segura(
-        fotos_imagenes[0],
+        url,
         dominios_permitidos=cfg_img['dominios_permitidos'],
     )
     if not url_validada:
-        raise TriajeNoEncontradoError('La fotografía principal no proviene de un dominio Cloudinary permitido.')
+        raise TriajeNoEncontradoError('La fotografía no proviene de un dominio Cloudinary permitido.')
 
     url_strip = construir_url_foto_sin_metadatos_cloudinary(url_validada)
     raw_bytes = _descargar_bytes_url_validada(
@@ -446,7 +449,7 @@ def obtener_foto_sanitizada_para_triaje(id_peticion: int, despacho_token: str = 
             validar_dns=True,
         )
     if not raw_bytes:
-        raise TriajeNoEncontradoError('No fue posible descargar la fotografía principal de forma segura.')
+        raise TriajeNoEncontradoError('No fue posible descargar la fotografía de forma segura.')
 
     try:
         return _reemplazar_imagen_sin_metadatos_jpeg(raw_bytes)
@@ -500,10 +503,18 @@ def _calcular_espera_backoff(intentos: int, *, backoff_base: float, backoff_max:
     return min(float(backoff_max), max(1.0, espera))
 
 
+def triaje_django_activo() -> bool:
+    return bool(getattr(settings, 'TRIAJE_DJANGO_ACTIVO', False))
+
+
+def automatizacion_triaje_activa() -> bool:
+    return triaje_django_activo() or bool(getattr(settings, 'TRIAJE_N8N_ACTIVO', False))
+
+
 def obtener_config_triaje() -> Dict[str, Any]:
     """Lee la configuración vigente del módulo triaje_ia desde Django settings."""
     return {
-        'activo': bool(getattr(settings, 'TRIAJE_N8N_ACTIVO', False)),
+        'activo': not triaje_django_activo() and bool(getattr(settings, 'TRIAJE_N8N_ACTIVO', False)),
         'webhook_url': str(getattr(settings, 'TRIAJE_N8N_WEBHOOK_URL', '') or '').strip(),
         'webhook_secret': str(getattr(settings, 'TRIAJE_N8N_WEBHOOK_SECRET', '') or '').strip(),
         'timeout': _leer_float_setting('TRIAJE_N8N_TIMEOUT_SEGUNDOS', 20.0, 0.5, 30.0),
@@ -793,10 +804,19 @@ def _asignar_al_terminar(triaje, *, duplicados_comprobados):
     """Se ejecuta dentro de la transacción que bloqueó el triaje."""
     if not settings.TRIAJE_ASIGNACION_AUTOMATICA or not duplicados_comprobados:
         return
+    if triaje_django_activo() and not obtener_config_triaje()['max_casos_vet']:
+        return
     if triaje.decision_veterinario != triaje.DECISION_PENDIENTE:
         return
     peticion = Peticiones.objects.select_for_update(no_key=True).get(pk=triaje.peticion_id)
-    if peticion.asignado_a_id or not _evaluar_elegibilidad_asignacion(peticion)[0]:
+    if peticion.asignado_a_id:
+        return
+    elegible, motivo = _evaluar_elegibilidad_asignacion(peticion)
+    if not elegible:
+        triaje.justificacion_recomendacion = motivo
+        triaje.resultado_raw.pop('asignacion_espera_cupo', None)
+        triaje.resultado_raw.pop('asignacion_espera_revision', None)
+        triaje.save(update_fields=['resultado_raw', 'justificacion_recomendacion'])
         return
     pares = PeticionPosibleDuplicado.objects.filter(Q(peticion_menor=peticion) | Q(peticion_mayor=peticion))
     revisados = set()
@@ -808,7 +828,8 @@ def _asignar_al_terminar(triaje, *, duplicados_comprobados):
         candidato.get('id_peticion') not in revisados for candidato in triaje.posibles_duplicados
     ):
         triaje.resultado_raw['asignacion_espera_revision'] = True
-        triaje.save(update_fields=['resultado_raw'])
+        triaje.justificacion_recomendacion = 'Asignación pendiente de revisión de posibles duplicados.'
+        triaje.save(update_fields=['resultado_raw', 'justificacion_recomendacion'])
         return
 
     sede = peticion.responsable.id_sede_id if peticion.responsable_id else None
@@ -821,7 +842,9 @@ def _asignar_al_terminar(triaje, *, duplicados_comprobados):
     elegibles = [v for v in carga['veterinarios'] if not v['saturado'] and v['id_veterinario'] in bloqueados]
     if not elegibles:
         triaje.resultado_raw['asignacion_espera_cupo'] = True
-        triaje.save(update_fields=['resultado_raw'])
+        triaje.resultado_raw.pop('asignacion_espera_revision', None)
+        triaje.justificacion_recomendacion = 'Asignación pendiente por falta de veterinarios activos con cupo.'
+        triaje.save(update_fields=['resultado_raw', 'justificacion_recomendacion'])
         tipo = 'SIN_VETERINARIO'
         if not NotificacionPeticion.objects.filter(id_peticion=peticion, tipo=tipo).exists():
             avisos = crear_notificaciones_peticion_usuarios(
@@ -844,6 +867,11 @@ def _asignar_al_terminar(triaje, *, duplicados_comprobados):
     vet = Usuarios.objects.get(pk=elegido['id_veterinario'])
     estado_anterior = peticion.id_estado
     estado = EstadoPeticiones.objects.filter(nombre__iexact='Asignada').first()
+    if estado is None and triaje_django_activo():
+        triaje.justificacion_recomendacion = 'Falta configurar el estado Asignada.'
+        triaje.resultado_raw['asignacion_espera_cupo'] = True
+        triaje.save(update_fields=['resultado_raw', 'justificacion_recomendacion'])
+        return
     peticion.asignado_a = vet
     peticion.fecha_asignacion = timezone.now()
     peticion.id_estado = estado or estado_anterior
@@ -863,8 +891,12 @@ def _asignar_al_terminar(triaje, *, duplicados_comprobados):
     triaje.decision_veterinario = triaje.DECISION_NO_APLICA
     triaje.decision_veterinario_observacion = motivo
     triaje.veterinario_asignado_decision_id = vet.pk
+    triaje.resultado_raw.pop('asignacion_espera_cupo', None)
+    triaje.resultado_raw.pop('asignacion_espera_revision', None)
+    triaje.carga_veterinarios_snapshot = carga['veterinarios'][:50]
     triaje.save(update_fields=['veterinario_recomendado', 'justificacion_recomendacion', 'decision_veterinario',
-                               'decision_veterinario_observacion', 'veterinario_asignado_decision_id'])
+                               'decision_veterinario_observacion', 'veterinario_asignado_decision_id',
+                               'resultado_raw', 'carga_veterinarios_snapshot', 'fecha_actualizacion'])
 
 
 def recuperar_asignaciones_sin_cupo(limite):
@@ -908,6 +940,7 @@ def ejecutar_deteccion_duplicados_triaje(
     *,
     usar_dinov2: Optional[bool] = True,
     registrar_alertas: bool = True,
+    exigir_alertas_persistidas: bool = False,
 ) -> Dict[str, Any]:
     """
     Reutiliza el detector oficial de duplicados (texto pg_trgm, GPS Haversine y DINOv2/dHash)
@@ -944,6 +977,8 @@ def ejecutar_deteccion_duplicados_triaje(
                 'respetadas_decision_previa': batch.respetadas_decision_previa,
             }
         except Exception as exc:
+            if exigir_alertas_persistidas:
+                raise
             logger.warning(
                 'No se pudieron persistir alertas de duplicados en triaje para petición #%s: %s',
                 id_peticion,
@@ -1060,6 +1095,7 @@ def ejecutar_triaje_local_privado(
     triaje: TriajePeticion,
     *,
     motivos_privacidad: Sequence[str],
+    despacho_token: str = '',
 ) -> Dict[str, Any]:
     """
     Mecanismo alternativo 100% local (sin llamadas a n8n/Gemini) para peticiones con contenido
@@ -1103,6 +1139,13 @@ def ejecutar_triaje_local_privado(
     ahora = _ahora_local()
     with transaction.atomic():
         triaje_upd = TriajePeticion.objects.select_for_update().get(pk=triaje.pk)
+        if despacho_token and (
+            triaje_upd.despacho_token != despacho_token
+            or triaje_upd.estado_envio != TriajePeticion.ENVIO_ENVIANDO
+            or not triaje_upd.lease_expira_en
+            or triaje_upd.lease_expira_en <= ahora
+        ):
+            return {'enviado': False, 'id_triaje': triaje.pk, 'motivo': 'DESPACHO_OBSOLETO'}
         triaje_upd.estado_envio = TriajePeticion.ENVIO_OMITIDO
         triaje_upd.estado_analisis = TriajePeticion.ANALISIS_PARCIAL
         triaje_upd.lease_expira_en = None
@@ -1153,7 +1196,7 @@ def despachar_triaje_por_id(
     mediante `despacho_token`.
     """
     cfg = obtener_config_triaje()
-    if not cfg['activo'] and not forzar_reenvio:
+    if triaje_django_activo() or (not cfg['activo'] and not forzar_reenvio):
         return {'enviado': False, 'id_triaje': id_triaje, 'motivo': 'DESACTIVADO'}
 
     ahora = _ahora_local()
@@ -1183,8 +1226,7 @@ def despachar_triaje_por_id(
         }
 
     if (
-        not forzar_reenvio
-        and triaje.estado_envio == TriajePeticion.ENVIO_ENVIANDO
+        triaje.estado_envio == TriajePeticion.ENVIO_ENVIANDO
         and triaje.lease_expira_en is not None
         and triaje.lease_expira_en > ahora
     ):
@@ -1209,7 +1251,8 @@ def despachar_triaje_por_id(
         }
 
     if not forzar_reenvio and int(triaje.intentos_envio or 0) >= int(triaje.max_intentos or 6):
-        TriajePeticion.objects.filter(pk=id_triaje).update(
+        TriajePeticion.objects.filter(pk=id_triaje, despacho_token=triaje.despacho_token,
+                                       estado_envio=triaje.estado_envio).update(
             estado_envio=TriajePeticion.ENVIO_FALLO_DEFINITIVO,
             lease_expira_en=None,
             proximo_reintento_en=None,
@@ -1229,32 +1272,14 @@ def despachar_triaje_por_id(
         desc_sanitizada,
         prueba_ficticia_autorizada=prueba_autorizada,
     )
-    if not es_seguro_ia:
-        return ejecutar_triaje_local_privado(
-            triaje.peticion,
-            triaje,
-            motivos_privacidad=motivos_priv,
-        )
-
-    try:
-        webhook_url = _validar_webhook_url(cfg['webhook_url'])
-    except ValueError as exc:
-        with transaction.atomic():
-            triaje_err = TriajePeticion.objects.select_for_update().filter(pk=id_triaje).first()
-            if triaje_err:
-                _registrar_fallo_envio(
-                    triaje_err,
-                    error_msg=str(exc),
-                    backoff_base=cfg['backoff_base'],
-                    backoff_max=cfg['backoff_max'],
-                )
-                return {'enviado': False, 'id_triaje': triaje_err.id_triaje, 'estado_envio': triaje_err.estado_envio}
-        return {'enviado': False, 'id_triaje': id_triaje, 'estado_envio': TriajePeticion.ENVIO_FALLO_TEMPORAL}
-
     claimed_token = uuid.uuid4().hex
-    lease_hasta = ahora + timedelta(seconds=cfg['lease_timeout'])
+    plazo = cfg['lease_timeout'] if es_seguro_ia else max(cfg['lease_timeout'], cfg['analisis_timeout'])
+    lease_hasta = ahora + timedelta(seconds=plazo)
 
-    condicion_elegible = Q(pk=id_triaje)
+    condicion_elegible = Q(pk=id_triaje, despacho_token=triaje.despacho_token,
+                           estado_envio=triaje.estado_envio) & ~Q(
+        estado_envio=TriajePeticion.ENVIO_ENVIANDO, lease_expira_en__gt=ahora,
+    )
     if not forzar_reenvio:
         condicion_elegible &= ~Q(estado_analisis=TriajePeticion.ANALISIS_COMPLETADO)
         condicion_elegible &= ~Q(estado_envio=TriajePeticion.ENVIO_ENVIADO)
@@ -1293,6 +1318,26 @@ def despachar_triaje_por_id(
             'id_triaje': id_triaje,
             'estado_envio': actual.get('estado_envio'),
         }
+
+    if not es_seguro_ia:
+        return ejecutar_triaje_local_privado(
+            triaje.peticion, triaje, motivos_privacidad=motivos_priv, despacho_token=claimed_token,
+        )
+
+    try:
+        webhook_url = _validar_webhook_url(cfg['webhook_url'])
+    except ValueError as exc:
+        with transaction.atomic():
+            triaje_err = TriajePeticion.objects.select_for_update().filter(
+                pk=id_triaje, despacho_token=claimed_token, estado_envio=TriajePeticion.ENVIO_ENVIANDO,
+            ).first()
+            if triaje_err:
+                _registrar_fallo_envio(
+                    triaje_err, error_msg=str(exc), incrementar_intento=False,
+                    backoff_base=cfg['backoff_base'], backoff_max=cfg['backoff_max'],
+                )
+                return {'enviado': False, 'id_triaje': id_triaje, 'estado_envio': triaje_err.estado_envio}
+        return {'enviado': False, 'id_triaje': id_triaje, 'motivo': 'DESPACHO_OBSOLETO'}
 
     clave_idem = triaje.clave_idempotencia
     payload = construir_payload_peticion_triaje(
@@ -1430,6 +1475,10 @@ def encolar_y_despachar_triaje_peticion(
     Crea/recupera el registro persistente de triaje de forma idempotente y
     programa su envío no bloqueante hacia n8n cuando TRIAJE_N8N_ACTIVO=True.
     """
+    if triaje_django_activo():
+        from triaje_ia.worker import encolar_triaje_django
+
+        return encolar_triaje_django(peticion, reintentar=forzar_reenvio)
     cfg = obtener_config_triaje()
     if not cfg['activo'] and not forzar_reenvio:
         return {'ejecutado': False, 'motivo': 'DESACTIVADO'}
@@ -1590,6 +1639,10 @@ def recuperar_trabajos_interrumpidos(
     Nota: `usar_advisory_lock` se conserva solo por compatibilidad de firma y se ignora para
     garantizar compatibilidad total con Supabase Transaction Pooler (puerto 6543).
     """
+    if triaje_django_activo():
+        from triaje_ia.worker import procesar_ciclo_django
+
+        return procesar_ciclo_django(limite=limite)
     _ = usar_advisory_lock
     cfg = obtener_config_triaje()
     if not cfg['activo']:
@@ -1741,10 +1794,11 @@ def _normalizar_lista_textos(valor: Any, *, max_items: int = 20, max_len: int = 
     return limpios
 
 
-def registrar_resultado_triaje(id_peticion: int, datos: Dict[str, Any]) -> TriajePeticion:
+def registrar_resultado_triaje(
+    id_peticion: int, datos: Dict[str, Any], *, desde_django: bool = False,
+) -> TriajePeticion:
     """
-    Persiste de forma idempotente y protegida contra concurrencia/callbacks obsoletos
-    el resultado del análisis recibido desde n8n.
+    Persiste de forma idempotente el resultado del trabajador Django o de n8n.
     Conserva la confirmación humana de prioridad y aplica la política de asignación.
     """
     peticion = (
@@ -1759,7 +1813,8 @@ def registrar_resultado_triaje(id_peticion: int, datos: Dict[str, Any]) -> Triaj
     resultado_raw = datos.get('resultado_raw')
     duplicados_comprobados = (isinstance(datos.get('posibles_duplicados'), list)
                              and isinstance(resultado_raw, dict) and bool(resultado_raw.get('duplicados_meta')))
-    foto_demo = False
+    foto_demo = bool(desde_django and isinstance(resultado_raw, dict)
+                     and resultado_raw.get('imagen_sintetica_demo') is True)
     es_callback_demo = isinstance(resultado_raw, dict) and resultado_raw.get('gemini_demo') is True
     if es_callback_demo:
         token = str(datos.get('despacho_token') or '')
@@ -1906,6 +1961,15 @@ def registrar_resultado_triaje(id_peticion: int, datos: Dict[str, Any]) -> Triaj
             },
         )
 
+        if desde_django:
+            if not token_entrante or token_entrante != triaje.despacho_token or (
+                triaje.estado_envio != triaje.ENVIO_ENVIANDO or not triaje.lease_expira_en
+                or triaje.lease_expira_en <= ahora
+            ):
+                raise StaleTriajeCallbackError('El trabajador perdió el lease de triaje.')
+        elif triaje_django_activo() or triaje.despacho_token.startswith('django-'):
+            raise StaleTriajeCallbackError('El triaje está reservado al trabajador Django.')
+
         # Protección contra callbacks de intentos obsoletos (fencing token)
         if token_entrante and (es_callback_demo or triaje.despacho_token) and token_entrante != triaje.despacho_token:
             raise StaleTriajeCallbackError(
@@ -1930,6 +1994,10 @@ def registrar_resultado_triaje(id_peticion: int, datos: Dict[str, Any]) -> Triaj
         triaje.estado_analisis = estado_analisis
         triaje.estado_envio = TriajePeticion.ENVIO_ENVIADO
         triaje.lease_expira_en = None
+        if desde_django:
+            triaje.enviado_en = triaje.ultimo_intento_en
+            triaje.ultimo_error_envio = ''
+            triaje.ultimo_codigo_http = None
         if (
             estado_analisis in (TriajePeticion.ANALISIS_FALLIDO, TriajePeticion.ANALISIS_PARCIAL)
             and prioridad_norm is None
@@ -1972,7 +2040,9 @@ def registrar_resultado_triaje(id_peticion: int, datos: Dict[str, Any]) -> Triaj
         if estado_analisis in (TriajePeticion.ANALISIS_COMPLETADO, TriajePeticion.ANALISIS_PARCIAL):
             triaje.completado_en = ahora
         triaje.save()
-        if prioridad_norm and estado_analisis in (triaje.ANALISIS_COMPLETADO, triaje.ANALISIS_PARCIAL):
+        if prioridad_norm and estado_analisis in (triaje.ANALISIS_COMPLETADO, triaje.ANALISIS_PARCIAL) and (
+            not desde_django or not resultado_raw.get('revision_humana_requerida')
+        ):
             _asignar_al_terminar(triaje, duplicados_comprobados=duplicados_comprobados)
 
         rt_notificar.actualizacion_silenciosa(

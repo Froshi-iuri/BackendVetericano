@@ -1350,6 +1350,9 @@ def _juridico_iniciar_peticion_create(self, request, *args, **kwargs):
     # notificación, se revierte la petición y la respuesta es 500 (sin estado a medias).
     # WS/FCM salen solo tras el COMMIT; correo y detección de duplicados siguen igual que antes.
     usuario_actor = request.user
+    from triaje_ia.services import triaje_django_activo
+
+    usar_triaje_django = triaje_django_activo()
 
     def _historial_y_notificaciones_en_transaccion(peticion_creada):
         # 1. Registrar creación en el historial
@@ -1384,6 +1387,10 @@ def _juridico_iniciar_peticion_create(self, request, *args, **kwargs):
         # 3. Crear notificaciones dentro de la aplicación web para Jurídico / Admin
         notificaciones_rt.extend(crear_notificaciones_nueva_peticion(peticion_creada, raise_on_error=True) or [])
         rt_notificar.entregar_notificaciones_peticion(notificaciones_rt)
+        if usar_triaje_django:
+            from triaje_ia.worker import encolar_triaje_django
+
+            encolar_triaje_django(peticion_creada)
 
     save_kwargs['_tras_crear_en_transaccion'] = _historial_y_notificaciones_en_transaccion
     peticion = serializer.save(**save_kwargs)
@@ -1391,8 +1398,8 @@ def _juridico_iniciar_peticion_create(self, request, *args, **kwargs):
     # 4. Si es una petición urgente, enviar correo automático a Jurídico
     info_correo = enviar_correo_peticion_urgente_juridico(peticion)
 
-    # 5. Ejecutar detección automática no bloqueante de posibles duplicados tras confirmar en BD
-    if _debe_ejecutar_deteccion_automatica(peticion):
+    # El modo Django ejecuta esta detección dentro del trabajador antes de asignar.
+    if not usar_triaje_django and _debe_ejecutar_deteccion_automatica(peticion):
         peticion_para_deteccion = peticion
         usuario_para_deteccion = request.user
 
@@ -1412,7 +1419,7 @@ def _juridico_iniciar_peticion_create(self, request, *args, **kwargs):
 
     # 6. Encolar triaje inteligente hacia n8n post-commit (apagado por defecto: TRIAJE_N8N_ACTIVO=False)
     from django.conf import settings as django_settings
-    if getattr(django_settings, 'TRIAJE_N8N_ACTIVO', False) and _debe_ejecutar_deteccion_automatica(peticion):
+    if not usar_triaje_django and getattr(django_settings, 'TRIAJE_N8N_ACTIVO', False) and _debe_ejecutar_deteccion_automatica(peticion):
         peticion_para_triaje = peticion
 
         def _ejecutar_triaje_n8n_post_commit():
@@ -1454,8 +1461,21 @@ _orig_asignar_peticion_update = AsignarPeticionView.update
 
 
 def _juridico_asignar_peticion_update(self, request, *args, **kwargs):
+    from triaje_ia.services import triaje_django_activo
+
+    if triaje_django_activo():
+        with transaction.atomic():
+            return _validar_y_asignar_peticion(self, request, args, kwargs, bloquear=True)
+    return _validar_y_asignar_peticion(self, request, args, kwargs, bloquear=False)
+
+
+def _validar_y_asignar_peticion(self, request, args, kwargs, *, bloquear):
     peticion = self.get_object()
     es_modelo_real = isinstance(peticion, Peticiones)
+    if es_modelo_real and bloquear:
+        # Leer nuevamente bajo el mismo bloqueo que usa el trabajador antes de
+        # validar si esta operación es una asignación o una reasignación.
+        peticion = Peticiones.objects.select_for_update(no_key=True).get(pk=peticion.pk)
 
     if _es_instancia_peticion_duplicada(peticion):
         return Response(

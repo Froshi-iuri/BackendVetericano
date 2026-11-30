@@ -675,6 +675,12 @@ GOOGLE_OAUTH_ALLOWED_HOSTED_DOMAINS = tuple(
 # ─── Triaje Inteligente IA (orquestación con n8n) ────────────────────────────────────────
 # Apagado por defecto hasta completar pruebas, migración y despliegue centralizado de n8n.
 TRIAJE_ASIGNACION_AUTOMATICA = _leer_env_bool('TRIAJE_ASIGNACION_AUTOMATICA', default=False)
+TRIAJE_DJANGO_ACTIVO = _leer_env_bool('TRIAJE_DJANGO_ACTIVO', default=False)
+TRIAJE_GEMINI_MODELO = os.environ.get('TRIAJE_GEMINI_MODELO', '').strip()
+TRIAJE_GEMINI_DEMOS_AUTOMATICAS = _leer_env_bool('TRIAJE_GEMINI_DEMOS_AUTOMATICAS', default=False)
+TRIAJE_GEMINI_TIMEOUT_SEGUNDOS = _leer_env_float_rango(
+    'TRIAJE_GEMINI_TIMEOUT_SEGUNDOS', default=20.0, min_val=2.0, max_val=45.0,
+)
 TRIAJE_N8N_ACTIVO = _leer_env_bool('TRIAJE_N8N_ACTIVO', default=False)
 TRIAJE_N8N_WEBHOOK_URL = os.environ.get('TRIAJE_N8N_WEBHOOK_URL', '').strip()
 TRIAJE_N8N_WEBHOOK_SECRET = os.environ.get('TRIAJE_N8N_WEBHOOK_SECRET', '').strip()
