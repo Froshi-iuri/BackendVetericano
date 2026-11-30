@@ -9,6 +9,7 @@ from peticiones.services.duplicados_service import PeticionNoEncontradaError
 from triaje_ia.authentication import TriajeServiceTokenAuthentication
 from triaje_ia.models import TriajePeticion
 from triaje_ia.permissions import EsJuridicoOAdminTriaje, EsServicioTriaje
+from triaje_ia.recovery import diagnostico_recuperador
 from triaje_ia.serializers import (
     TriajeDecisionInputSerializer,
     TriajeDuplicadosInputSerializer,
@@ -191,6 +192,13 @@ class TriajeInternoReintentarPendientesView(_VistaInternaTriajeBase):
             recuperar_trabajos_interrumpidos(limite=limite_int),
             status=status.HTTP_200_OK,
         )
+
+
+class TriajeDiagnosticoView(APIView):
+    permission_classes = [IsAuthenticated, EsJuridicoOAdminTriaje]
+
+    def get(self, request):
+        return Response(diagnostico_recuperador())
 
 
 class TriajeDetallePeticionView(APIView):

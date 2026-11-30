@@ -664,14 +664,15 @@ def calcular_carga_veterinarios(
         if sede_preferida is None and getattr(peticion, 'responsable', None):
             sede_preferida = getattr(peticion.responsable, 'id_sede_id', None)
 
-    filtro_no_finalizada = (
-        ~Q(peticiones_asignadas__id_estado__nombre__icontains='atendid')
-        & ~Q(peticiones_asignadas__id_estado__nombre__icontains='finaliz')
-        & ~Q(peticiones_asignadas__id_estado__nombre__icontains='alta')
-        & ~Q(peticiones_asignadas__id_estado__nombre__icontains='cerrad')
-        & ~Q(peticiones_asignadas__id_estado__nombre__icontains='resuelt')
-        & ~Q(peticiones_asignadas__id_estado__nombre__icontains='duplicad')
-    )
+    def filtro_estados(*nombres):
+        filtro = Q()
+        for nombre in nombres:
+            filtro |= Q(peticiones_asignadas__id_estado__nombre__iexact=nombre)
+        return filtro
+
+    estados_pendientes = filtro_estados('Pendiente', 'En evaluación', 'En revisión', 'Asignada')
+    estados_en_proceso = filtro_estados('En Proceso', 'En tratamiento', 'En observación')
+    estados_finalizados = filtro_estados('Atendida', 'Finalizada', 'Alta médica', 'Cerrada', 'Resuelta')
     filtro_urgente = (
         Q(peticiones_asignadas__prioridad__iexact='alta')
         | Q(peticiones_asignadas__prioridad__iexact='urgente')
@@ -693,38 +694,22 @@ def calcular_carga_veterinarios(
         total_asig=Count('peticiones_asignadas', distinct=True),
         pendientes_asig=Count(
             'peticiones_asignadas',
-            filter=(
-                Q(peticiones_asignadas__id_estado__nombre__icontains='pendiente')
-                | Q(peticiones_asignadas__id_estado__nombre__icontains='evalua')
-                | Q(peticiones_asignadas__id_estado__nombre__icontains='asignad')
-                | Q(peticiones_asignadas__id_estado__nombre__icontains='revis')
-            ),
+            filter=estados_pendientes,
             distinct=True,
         ),
         en_proceso_asig=Count(
             'peticiones_asignadas',
-            filter=(
-                Q(peticiones_asignadas__id_estado__nombre__icontains='proceso')
-                | Q(peticiones_asignadas__id_estado__nombre__icontains='atenci')
-                | Q(peticiones_asignadas__id_estado__nombre__icontains='curso')
-                | Q(peticiones_asignadas__id_estado__nombre__icontains='tratam')
-            ),
+            filter=estados_en_proceso,
             distinct=True,
         ),
         finalizadas_asig=Count(
             'peticiones_asignadas',
-            filter=(
-                Q(peticiones_asignadas__id_estado__nombre__icontains='atendid')
-                | Q(peticiones_asignadas__id_estado__nombre__icontains='finaliz')
-                | Q(peticiones_asignadas__id_estado__nombre__icontains='alta')
-                | Q(peticiones_asignadas__id_estado__nombre__icontains='cerrad')
-                | Q(peticiones_asignadas__id_estado__nombre__icontains='resuelt')
-            ),
+            filter=estados_finalizados,
             distinct=True,
         ),
         urgentes_activos=Count(
             'peticiones_asignadas',
-            filter=filtro_no_finalizada & filtro_urgente,
+            filter=(estados_pendientes | estados_en_proceso) & filtro_urgente,
             distinct=True,
         ),
     )
@@ -1893,10 +1878,13 @@ def registrar_resultado_triaje(
     if not isinstance(resultado_raw, dict):
         resultado_raw = {}
     else:
+        campos_reservados = {'escenario_demo', 'foto_duplicados_demo', 'imagen_sintetica_demo',
+                             'asignacion_espera_revision'}
+        if not desde_django:
+            campos_reservados.update(('asignacion_espera_cupo', 'checkpoint_django'))
         resultado_raw = {
             k: v for k, v in resultado_raw.items()
-            if k not in ('escenario_demo', 'foto_duplicados_demo', 'imagen_sintetica_demo',
-                         'asignacion_espera_cupo', 'asignacion_espera_revision')
+            if k not in campos_reservados
         }
     ia_raw = resultado_raw.get('ia') if isinstance(resultado_raw.get('ia'), dict) else {}
 
@@ -1996,8 +1984,8 @@ def registrar_resultado_triaje(
         triaje.lease_expira_en = None
         if desde_django:
             triaje.enviado_en = triaje.ultimo_intento_en
-            triaje.ultimo_error_envio = ''
-            triaje.ultimo_codigo_http = None
+            triaje.ultimo_error_envio = redactar_secretos(datos.get('causa_terminal') or '')
+            triaje.ultimo_codigo_http = datos.get('codigo_http_terminal')
         if (
             estado_analisis in (TriajePeticion.ANALISIS_FALLIDO, TriajePeticion.ANALISIS_PARCIAL)
             and prioridad_norm is None

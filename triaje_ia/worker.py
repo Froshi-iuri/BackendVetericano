@@ -66,7 +66,8 @@ def encolar_triaje_django(peticion, *, reintentar=False):
     triaje.despacho_token = ''
     triaje.lease_expira_en = None
     triaje.proximo_reintento_en = None
-    triaje.resultado_raw.pop('checkpoint_django', None)
+    if triaje.resultado_raw.get('checkpoint_django', {}).get('causa_terminal'):
+        triaje.resultado_raw.pop('checkpoint_django', None)
     triaje.save(update_fields=['estado_envio', 'estado_analisis', 'intentos_envio', 'despacho_token',
                                'lease_expira_en', 'proximo_reintento_en', 'resultado_raw', 'fecha_actualizacion'])
     return {**info, 'estado_envio': triaje.estado_envio, 'ejecutado': True, 'asincrono': True}
@@ -247,12 +248,16 @@ def _procesar(triaje, agotado, cfg):
                 sanitizar_texto_pii_para_ia(triaje.peticion.descripcion),
                 f'{exc} Requiere revisión humana.', requiere_revision=True,
             )
+            analisis['causa_terminal'] = str(exc)
+            analisis['codigo_http_terminal'] = exc.codigo
         if analisis is None:
             return
         _renovar(triaje, cfg, resultado_raw={**triaje.resultado_raw, 'checkpoint_django': analisis})
 
     _renovar(triaje, cfg, verificando_duplicados=True)
     meta = analisis['resultado_raw'].copy()
+    candidatos = []
+    causa_duplicados = ''
     try:
         if agotado:
             raise RuntimeError('Se agotaron los intentos antes de confirmar los duplicados.')
@@ -277,24 +282,31 @@ def _procesar(triaje, agotado, cfg):
                     else alerta.peticion_menor)
             if otro.pk not in conocidos:
                 candidatos.append({'id_peticion': otro.pk, 'numero_radicado': otro.numero_radicado})
+        if meta['duplicados_meta'].get('metodo_imagen') in ('dhash_fallback', 'dinov2_no_disponible'):
+            causa_duplicados = 'DINOv2 no disponible para verificar posibles duplicados.'
     except Exception as exc:
         logger.warning('Fallo de duplicados en triaje Django #%s (%s).', triaje.pk, type(exc).__name__)
+        causa_duplicados = 'No fue posible verificar posibles duplicados.'
+
+    if causa_duplicados:
         if triaje.intentos_envio < triaje.max_intentos:
-            _registrar_error(triaje, cfg, 'La detección de duplicados quedó pendiente de reintento.')
+            _registrar_error(triaje, cfg, causa_duplicados)
             return
-        candidatos = []
-        meta.update(revision_humana_requerida=True, duplicados_meta={})
-        analisis = {**analisis, 'estado_analisis': triaje.ANALISIS_PARCIAL}
+        meta.update(revision_humana_requerida=True, checkpoint_django=analisis)
+        analisis = {
+            **analisis, 'estado_analisis': triaje.ANALISIS_PARCIAL,
+            'causa_terminal': ' '.join(filter(None, (analisis.get('causa_terminal'), causa_duplicados))),
+        }
 
     motivo = ''
     if meta.get('revision_humana_requerida'):
-        motivo = ('Asignación pendiente de revisión humana del análisis o de los duplicados.'
-                  if meta.get('duplicados_meta') else 'No fue posible verificar posibles duplicados.')
+        motivo = causa_duplicados or 'Asignación pendiente de revisión humana del análisis o de los duplicados.'
     elif not settings.TRIAJE_ASIGNACION_AUTOMATICA:
         motivo = 'La asignación automática está desactivada.'
     elif not cfg['max_casos_vet']:
-        motivo = 'Falta configurar un máximo de casos activos por veterinario.'
-        meta['revision_humana_requerida'] = True
+        motivo = 'Asignación pendiente: configura un máximo válido de casos activos por veterinario.'
+        meta['asignacion_espera_cupo'] = True
+        logger.warning('Triaje Django #%s pendiente por falta de cupo configurado.', triaje.pk)
     elif triaje.peticion.asignado_a_id:
         motivo = 'La petición conserva el veterinario asignado.'
 

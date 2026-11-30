@@ -78,9 +78,10 @@ def analizar_con_gemini(descripcion, fotos=()):
             timeout=(5, settings.TRIAJE_GEMINI_TIMEOUT_SEGUNDOS),
             allow_redirects=False,
         )
+    except requests.Timeout as exc:
+        raise GeminiError('Gemini excedió el tiempo de espera.', reintentar=True) from exc
     except requests.RequestException as exc:
-        raise GeminiError('Gemini no respondió dentro del plazo o no está disponible.',
-                          reintentar=True) from exc
+        raise GeminiError('Error de red al contactar a Gemini.', reintentar=True) from exc
 
     codigo = respuesta.status_code
     if codigo == 429:
@@ -104,7 +105,7 @@ def analizar_con_gemini(descripcion, fotos=()):
         if prioridad not in PRIORIDADES or not justificacion or not isinstance(salida['justificacion'], str):
             raise ValueError('Prioridad o justificación inválida')
     except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
-        raise GeminiError('Gemini no devolvió un análisis utilizable.') from exc
+        raise GeminiError('Gemini devolvió JSON inválido o un análisis incompleto.', codigo=codigo) from exc
 
     def signos(campo):
         return [sanitizar_texto_pii_para_ia(valor, max_len=120)

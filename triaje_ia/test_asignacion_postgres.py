@@ -1,5 +1,7 @@
 """Ejecutar con vetericano.test_settings y TRIAJE_PRUEBA_POSTGRES=1."""
 import os
+import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -202,6 +204,68 @@ class AsignacionPostgresTests(_BaseTriajeSqliteTestCase):
             self.assertEqual(NotificacionPeticion.objects.filter(id_peticion=caso, tipo=tipo).count(), 1)
         self.assertEqual(Counter(caso.asignado_a_id for caso in casos),
                          {None: 2, self.vet_1.pk: 1, self.vet_2.pk: 1})
+
+    @override_settings(TRIAJE_DJANGO_ACTIVO=True, TRIAJE_N8N_ACTIVO=False)
+    def test_reinicio_de_proceso_reutiliza_checkpoint_y_asigna_una_vez(self):
+        # Windows usa TerminateProcess para ambas operaciones de Popen.
+        terminaciones = ('terminate',) if os.name == 'nt' else ('terminate', 'kill')
+        for terminacion in terminaciones:
+            with self.subTest(terminacion=terminacion):
+                caso = self._crear_peticion(con_evidencia=False)
+                encolar_triaje_django(caso)
+                codigo = """
+import sys
+from time import sleep
+import django
+from unittest.mock import patch
+from diagnostico_ia.apps import DiagnosticoIaConfig
+with patch('dotenv.load_dotenv', return_value=False), patch.object(DiagnosticoIaConfig, 'ready', return_value=None):
+    django.setup()
+from django.db import connection
+from django.test import override_settings
+from triaje_ia.worker import procesar_ciclo_django
+assert connection.settings_dict['HOST'] in ('127.0.0.1', 'localhost')
+connection.settings_dict['NAME'] = 'test_vetericano'
+assert sys.argv[1].startswith('triaje_test_') and sys.argv[1].isidentifier()
+with connection.cursor() as cur:
+    cur.execute('SET search_path TO ' + sys.argv[1] + ', public')
+resultado = {'prioridad_sugerida': 'MEDIA', 'justificacion': 'Análisis de prueba',
+             'resultado_raw': {'revision_humana_requerida': False}}
+with override_settings(TRIAJE_DJANGO_ACTIVO=True, TRIAJE_N8N_ACTIVO=False,
+                       TRIAJE_ASIGNACION_AUTOMATICA=True, TRIAJE_MAX_CASOS_ACTIVOS_VETERINARIO=1):
+    with patch('triaje_ia.worker._analizar', return_value=resultado), patch(
+            'triaje_ia.worker.detectar_y_registrar_duplicados_al_iniciar', side_effect=lambda *a, **kw: sleep(60)):
+        procesar_ciclo_django(limite=1)
+"""
+                proceso = subprocess.Popen([sys.executable, '-B', '-c', codigo, self.schema])
+                try:
+                    limite = time.monotonic() + 20
+                    while time.monotonic() < limite and proceso.poll() is None:
+                        triaje = TriajePeticion.objects.get(peticion=caso)
+                        if triaje.resultado_raw.get('checkpoint_django'):
+                            break
+                        time.sleep(0.1)
+                    else:
+                        self.fail(f'El proceso no guardó el checkpoint. Código: {proceso.poll()}')
+                    self.assertIsNone(_reclamar_siguiente(obtener_config_triaje()))
+                    getattr(proceso, terminacion)()
+                    proceso.wait(timeout=10)
+                finally:
+                    if proceso.poll() is None:
+                        proceso.kill()
+                        proceso.wait(timeout=10)
+
+                TriajePeticion.objects.filter(pk=triaje.pk).update(lease_expira_en=timezone.now())
+                with patch('triaje_ia.worker._analizar') as gemini, patch(
+                    'triaje_ia.worker.ejecutar_deteccion_duplicados_triaje',
+                    return_value={'posibles_duplicados': [], 'parametros': {'texto_activo': True}},
+                ):
+                    self.assertEqual(procesar_ciclo_django()['procesados'], 1)
+                    gemini.assert_not_called()
+                caso.refresh_from_db()
+                self.assertIsNotNone(caso.asignado_a_id)
+                self.assertEqual(HistorialAsignacionPeticion.objects.filter(id_peticion=caso).count(), 1)
+                self.assertEqual(NotificacionPeticion.objects.filter(id_peticion=caso, tipo='ASIGNACION').count(), 1)
 
     @override_settings(TRIAJE_DJANGO_ACTIVO=True, TRIAJE_GEMINI_PERMITIR_DENUNCIAS_REALES=False,
                        DUPLICADOS_IA_DINOV2_ACTIVA=False, DUPLICADOS_DETECCION_AUTOMATICA_ACTIVA=True)

@@ -5,6 +5,7 @@ from io import StringIO
 from unittest import skipUnless
 from unittest.mock import Mock, patch
 
+import requests
 from django.conf import settings
 from django.core.management import call_command
 from django.test import SimpleTestCase, override_settings
@@ -15,9 +16,11 @@ from peticiones.models import EvidenciaPeticiones, HistorialAsignacionPeticion, 
 from triaje_ia.escenarios_demo import ESCENARIOS_DEMO, dibujar_imagen_demo
 from triaje_ia.gemini import GeminiError, analizar_con_gemini
 from triaje_ia.models import TriajePeticion
+from triaje_ia import recovery
 from triaje_ia.services import (
     StaleTriajeCallbackError,
     _reemplazar_imagen_sin_metadatos_jpeg,
+    calcular_carga_veterinarios,
     obtener_config_triaje,
     registrar_resultado_triaje,
     sanitizar_texto_pii_para_ia,
@@ -212,6 +215,8 @@ class TriajeWorkerTests(_BaseTriajeSqliteTestCase):
         self.assertIsNone(triaje.nivel_confianza)
         self.assertIsNone(triaje.peticion.asignado_a_id)
         self.assertIn('HTTP 403', triaje.justificacion)
+        self.assertIn('HTTP 403', triaje.ultimo_error_envio)
+        self.assertEqual(triaje.ultimo_codigo_http, 403)
 
     def test_cuota_reintenta_con_espera_y_termina_en_revision(self):
         self.http.return_value = Mock(status_code=429, headers={'Retry-After': '120'})
@@ -234,6 +239,69 @@ class TriajeWorkerTests(_BaseTriajeSqliteTestCase):
         self.assertEqual(triaje.estado_analisis, 'PARCIAL')
         self.assertIsNone(triaje.peticion.asignado_a_id)
         self.assertIn('Cuota', triaje.justificacion)
+        self.assertIn('Cuota', triaje.ultimo_error_envio)
+        self.assertEqual(triaje.ultimo_codigo_http, 429)
+
+    def test_fallos_controlados_de_gemini_conservan_causa(self):
+        for error, causa, codigo in (
+            (requests.Timeout('detalle privado'), 'tiempo de espera', None),
+            (requests.ConnectionError('detalle privado'), 'Error de red', None),
+            (None, 'JSON inválido', 200),
+        ):
+            with self.subTest(causa=causa):
+                self.http.side_effect = error
+                self.http.return_value = Mock(status_code=200, json=Mock(side_effect=ValueError('detalle privado')))
+                peticion = self.encolar()
+                TriajePeticion.objects.filter(peticion=peticion).update(max_intentos=1)
+                procesar_ciclo_django()
+                triaje = TriajePeticion.objects.get(peticion=peticion)
+                self.assertEqual(triaje.estado_analisis, 'PARCIAL')
+                self.assertIn(causa, triaje.ultimo_error_envio)
+                self.assertNotIn('detalle privado', triaje.ultimo_error_envio)
+                self.assertEqual(triaje.ultimo_codigo_http, codigo)
+                self.assertIsNone(triaje.peticion.asignado_a_id)
+
+    def test_dinov2_degradado_reintenta_sin_gemini_y_termina_en_revision(self):
+        peticion = self.encolar()
+        TriajePeticion.objects.filter(peticion=peticion).update(max_intentos=2)
+        self.duplicados.return_value = {
+            'posibles_duplicados': [], 'parametros': {'metodo_imagen': 'dhash_fallback'},
+        }
+        procesar_ciclo_django()
+        triaje = TriajePeticion.objects.get(peticion=peticion)
+        self.assertEqual(triaje.estado_envio, 'FALLO_TEMPORAL')
+        self.assertGreater(triaje.proximo_reintento_en, timezone.now())
+        TriajePeticion.objects.filter(pk=triaje.pk).update(proximo_reintento_en=timezone.now())
+        procesar_ciclo_django()
+        triaje.refresh_from_db()
+        self.assertEqual(triaje.estado_analisis, 'PARCIAL')
+        self.assertIn('DINOv2', triaje.ultimo_error_envio)
+        self.assertIsNone(triaje.peticion.asignado_a_id)
+        self.assertFalse(NotificacionPeticion.objects.filter(id_peticion=peticion, tipo='ASIGNACION').exists())
+        self.http.assert_called_once()
+
+    def test_cupo_invalido_se_recupera_sin_repetir_gemini(self):
+        for cupo in (None, 'inválido', 0, -1):
+            with self.subTest(cupo=cupo), override_settings(TRIAJE_MAX_CASOS_ACTIVOS_VETERINARIO=cupo):
+                peticion = self.encolar()
+                procesar_ciclo_django()
+                triaje = TriajePeticion.objects.get(peticion=peticion)
+                self.assertIn('máximo válido', triaje.justificacion_recomendacion)
+                self.assertTrue(triaje.resultado_raw['asignacion_espera_cupo'])
+                self.assertIsNone(triaje.peticion.asignado_a_id)
+        procesar_ciclo_django()
+        self.assertEqual(TriajePeticion.objects.filter(peticion__asignado_a__isnull=False).count(), 2)
+        self.assertEqual(self.http.call_count, 4)
+
+    def test_carga_usa_estados_exactos_y_excluye_terminales(self):
+        for nombre in ('En revisión', 'Asignada', 'En tratamiento', 'En observación',
+                       'Atendida', 'Finalizada', 'En revisión finalizada'):
+            estado, _ = type(self.estado_fin).objects.get_or_create(nombre=nombre, defaults={'activo': True})
+            peticion = self._crear_peticion(estado=estado, asignado_a=self.vet_1, prioridad='urgente')
+            self.assertEqual(peticion.id_estado, estado)
+        veterinarios = calcular_carga_veterinarios()['veterinarios']
+        vet = next(vet for vet in veterinarios if vet['id_veterinario'] == self.vet_1.pk)
+        self.assertEqual((vet['pendientes'], vet['en_proceso'], vet['carga_activa']), (2, 2, 4))
 
     def test_reinicio_reclama_lease_y_rechaza_resultados_obsoletos(self):
         peticion = self.encolar()
@@ -261,6 +329,25 @@ class TriajeWorkerTests(_BaseTriajeSqliteTestCase):
         triaje.refresh_from_db()
         self.assertEqual(triaje.estado_analisis, 'COMPLETADO')
         self.http.assert_called_once()
+
+
+class DiagnosticoWorkerTests(SimpleTestCase):
+    @override_settings(TRIAJE_DJANGO_ACTIVO=True)
+    def test_ciclo_recupera_tras_fallo_y_reporta_diagnostico_sin_detalles_privados(self):
+        with patch.object(recovery, '_STARTED_PID', os.getpid()), patch.object(
+            recovery, '_ULTIMO_CICLO', (None, None),
+        ), patch.object(recovery.connections, 'close_all'), patch(
+            'triaje_ia.services.recuperar_trabajos_interrumpidos', side_effect=(ValueError('detalle privado'), {}),
+        ):
+            with self.assertLogs('triaje_ia.recovery', level='ERROR') as logs:
+                recovery._ejecutar_ciclo_recuperacion()
+            self.assertNotIn('detalle privado', ''.join(logs.output))
+            anterior = recovery.diagnostico_recuperador()
+            self.assertEqual(anterior['resultado'], 'error')
+            recovery._ejecutar_ciclo_recuperacion()
+            nuevo = recovery.diagnostico_recuperador()
+            self.assertEqual(nuevo['resultado'], 'ok')
+            self.assertGreaterEqual(nuevo['ultimo_ciclo'], anterior['ultimo_ciclo'])
 
 
 @skipUnless(os.getenv('TRIAJE_PRUEBA_GEMINI_REAL') == '1', 'Prueba externa de Gemini activada explícitamente')
