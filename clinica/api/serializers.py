@@ -155,6 +155,10 @@ class ExpedienteCompletoSerializer(serializers.Serializer):
     rescate = serializers.JSONField(required=False, allow_null=True)
     medicamentos_usados = CampoPassthroughJSONField(required=False, allow_null=True)
     sincronizacion_offline = CampoPassthroughJSONField(required=False, allow_null=True)
+    # Atención iniciada en POST /api/clinica/atenciones/iniciar/ que este guardado completa.
+    # Clave de idempotencia generada por el cliente mientras diligencia la consulta nueva.
+    # La atención se registra solo al guardar; un reintento con la misma clave no duplica.
+    clave_atencion = serializers.CharField(required=False, allow_null=True, allow_blank=True, max_length=100)
 
     def validate(self, attrs):
         id_animal = attrs.get('id_animal')
@@ -290,11 +294,37 @@ class ExpedienteCompletoSerializer(serializers.Serializer):
             extraer_alertas_farmacia,
         )
 
+        from clinica.services import atenciones as servicio_atenciones
+
         consumos_kit = validated_data.get('_consumos_kit_normalizados') or []
         es_offline_kit = bool(validated_data.get('_es_offline_kit', False))
         id_vet_kit = validated_data.get('_id_veterinario_kit')
+        request_ctx = self.context.get('request')
+        usuario_ctx = getattr(request_ctx, 'user', None)
 
         with transaction.atomic():
+            # Idempotencia del guardado: si esta clave ya guardó una consulta, este POST es un
+            # reintento (doble clic, timeout, fallback del cliente) y se devuelve la existente.
+            animal_req = validated_data.get('animal') if isinstance(validated_data.get('animal'), dict) else {}
+            clave_atencion, atencion_guardada = servicio_atenciones.buscar_atencion_guardada(
+                veterinario=usuario_ctx,
+                clave_atencion=validated_data.get('clave_atencion'),
+                id_animal=validated_data.get('id_animal') or animal_req.get('id_animal') or animal_req.get('id'),
+            )
+            if atencion_guardada is not None:
+                consulta_guardada = atencion_guardada.consulta
+                historia_guardada = atencion_guardada.historia
+                animal_guardado = atencion_guardada.animal
+                return {
+                    'status': 'success',
+                    'id_animal': animal_guardado.id_animal,
+                    'historia_id': historia_guardada.id_historia,
+                    'consulta_id': consulta_guardada.id_consulta,
+                    'numero_historia': historia_guardada.numero_historia or f"HC-{animal_guardado.id_animal}",
+                    'medicamentos_descontados': [],
+                    'atencion_reutilizada': True,
+                }
+
             if consumos_kit:
                 id_consulta_previa = verificar_idempotencia_consumo_clinico(
                     consumos=consumos_kit,
@@ -516,6 +546,16 @@ class ExpedienteCompletoSerializer(serializers.Serializer):
                 motivo_ingreso_cba=hoja3_data.get('motivoIngresoNoIngreso', ''),
                 canil_asignado=hoja3_data.get('canilAsignado', ''),
                 funcionario_recibe_cba=funcionario_cba
+            )
+
+            # 5.1 Atención clínica: se registra AHORA, al guardar la consulta nueva y en la misma
+            # transacción (cualquier error posterior revierte consulta y atención).
+            servicio_atenciones.registrar_atencion_de_consulta(
+                veterinario=usuario_ctx,
+                consulta=consulta,
+                historia=historia,
+                animal=animal_obj,
+                clave=clave_atencion,
             )
 
             # 6. Diagnóstico y Catálogo de Patologías

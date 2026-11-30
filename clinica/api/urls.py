@@ -11,6 +11,7 @@ from .views import (
     SeguimientoHospitalarioViewSet,
     ExpedienteCompletoAPIView,
     ExpedientePorAnimalAPIView,
+    AtencionEstadisticasAPIView,
 )
 
 router = DefaultRouter()
@@ -27,5 +28,6 @@ urlpatterns = [
     path('expediente-completo/', ExpedienteCompletoAPIView.as_view(), name='expediente-completo-post'),
     path('expediente-completo/<int:id_consulta>/', ExpedienteCompletoAPIView.as_view(), name='expediente-completo-get'),
     path('expediente-por-animal/<int:id_animal>/', ExpedientePorAnimalAPIView.as_view(), name='expediente-por-animal'),
+    path('atenciones/estadisticas/', AtencionEstadisticasAPIView.as_view(), name='atencion-estadisticas'),
     path('', include(router.urls)),
 ]

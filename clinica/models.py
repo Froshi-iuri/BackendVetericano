@@ -1,4 +1,7 @@
+import uuid
+
 from django.db import models
+from django.utils import timezone
 
 
 class HistoriaClinica(models.Model):
@@ -158,3 +161,76 @@ class SeguimientoHospitalario(models.Model):
 
     def __str__(self):
         return f"Seguimiento Hosp #{self.id_seguimiento_hosp}"
+
+
+class AtencionClinica(models.Model):
+    """
+    Registro persistente de cada atención clínica real realizada por un veterinario.
+
+    Una atención existe solo cuando se guardó correctamente una consulta clínica NUEVA: se crea
+    en la misma transacción que la consulta y queda ligada 1:1 a ella (``id_consulta`` NOT NULL
+    y UNIQUE). Abrir formularios o historias no crea registros. Tabla administrada por Django
+    (``atencion_clinica``) que referencia las tablas no administradas ``historia_clinica`` y
+    ``consulta`` sin alterarlas.
+    """
+
+    ESTADO_FINALIZADA = 'FINALIZADA'
+    ESTADO_ANULADA = 'ANULADA'
+    ESTADOS = (
+        (ESTADO_FINALIZADA, 'Finalizada'),
+        (ESTADO_ANULADA, 'Anulada'),
+    )
+
+    id_atencion = models.BigAutoField(primary_key=True)
+    uuid_atencion = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    veterinario = models.ForeignKey(
+        'users.Usuarios',
+        models.PROTECT,
+        db_column='id_veterinario',
+        related_name='atenciones_clinicas',
+        db_index=False,  # cubierto por el índice compuesto ix_atencion_vet_estado
+    )
+    animal = models.ForeignKey(
+        'animales.Animal',
+        models.PROTECT,
+        db_column='id_animal',
+        related_name='atenciones_clinicas',
+    )
+    historia = models.ForeignKey(
+        HistoriaClinica,
+        models.PROTECT,
+        db_column='id_historia',
+        related_name='atenciones_clinicas',
+    )
+    consulta = models.OneToOneField(
+        Consulta,
+        models.PROTECT,
+        db_column='id_consulta',
+        related_name='atencion_clinica',
+    )
+    clave_idempotencia = models.CharField(max_length=100)
+    estado = models.CharField(max_length=12, choices=ESTADOS, default=ESTADO_FINALIZADA)
+    # Momento en que se guardó la consulta (abrir el formulario no se registra).
+    fecha_inicio = models.DateTimeField(default=timezone.now)
+    fecha_fin = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        managed = True
+        db_table = 'atencion_clinica'
+        ordering = ['-fecha_inicio', '-id_atencion']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['veterinario', 'clave_idempotencia'],
+                name='uq_atencion_clinica_vet_clave',
+            ),
+            models.CheckConstraint(
+                condition=models.Q(estado__in=['FINALIZADA', 'ANULADA']),
+                name='ck_atencion_clinica_estado',
+            ),
+        ]
+        indexes = [
+            models.Index(fields=['veterinario', 'estado'], name='ix_atencion_vet_estado'),
+        ]
+
+    def __str__(self):
+        return f"Atención #{self.id_atencion} (Vet #{self.veterinario_id}, Consulta #{self.consulta_id})"
