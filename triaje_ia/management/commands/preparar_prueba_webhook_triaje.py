@@ -16,13 +16,13 @@ from triaje_ia.services import (
     coincide_con_escenario_demo,
     evaluar_privacidad_para_gemini,
     sanitizar_texto_pii_para_ia,
+    triaje_django_activo,
 )
 
 
 class Command(BaseCommand):
     help = (
-        'Prepara un registro TriajePeticion de prueba con despacho_token válido para probar '
-        'el webhook real de n8n sin activar TRIAJE_N8N_ACTIVO y bloqueando peticiones reales.'
+        'Autoriza y encola un escenario sintético para Django o prepara el despacho de prueba de n8n.'
     )
 
     def add_arguments(self, parser):
@@ -41,6 +41,8 @@ class Command(BaseCommand):
         id_peticion = int(options['id_peticion'])
         escenario = options['escenario']
         foto_duplicados = options['foto_duplicados_url'].strip()
+        usar_django = triaje_django_activo()
+        triaje_existente = TriajePeticion.objects.select_for_update().filter(peticion_id=id_peticion).first()
         peticion = (
             Peticiones.objects.select_for_update()
             .prefetch_related('evidenciapeticiones_set')
@@ -69,15 +71,27 @@ class Command(BaseCommand):
                 f'Seguridad: la petición contiene datos confidenciales o PII residual ({", ".join(motivos)}).'
             )
 
-        triaje_existente = TriajePeticion.objects.select_for_update().filter(peticion_id=id_peticion).first()
         if triaje_existente and (
             triaje_existente.estado_analisis == TriajePeticion.ANALISIS_COMPLETADO
+            or (usar_django and triaje_existente.estado_analisis == TriajePeticion.ANALISIS_EN_PROCESO)
             or triaje_existente.decision_prioridad != TriajePeticion.DECISION_PENDIENTE
             or triaje_existente.decision_veterinario != TriajePeticion.DECISION_PENDIENTE
         ):
             raise CommandError(
-                f'La petición #{id_peticion} ya tiene un triaje completado o con decisión humana; no se sobrescribe.'
+                f'La petición #{id_peticion} tiene un triaje en proceso, completado o con decisión humana.'
             )
+
+        if usar_django:
+            from triaje_ia.worker import encolar_triaje_django
+
+            resultado = encolar_triaje_django(peticion, reintentar=True)
+            if not resultado['ejecutado']:
+                raise CommandError('El triaje de prueba no se puede encolar en su estado actual.')
+            TriajePeticion.objects.filter(pk=resultado['id_triaje']).update(resultado_raw={
+                'escenario_demo': escenario, 'foto_duplicados_demo': foto_duplicados,
+            })
+            self.stdout.write(json.dumps(resultado, ensure_ascii=False))
+            return
 
         ahora = _ahora_local() or timezone.now()
         token = uuid.uuid4().hex
