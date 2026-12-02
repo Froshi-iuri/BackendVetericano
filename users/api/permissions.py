@@ -296,11 +296,17 @@ class PermisoAdopciones(BasePermission):
     """
     Permiso para el catálogo de animales disponibles para adopción:
     - Lectura (GET): pública o autenticada (usado por web y móvil para ver mascotas adoptables).
+    - Solicitar adopción (POST a /solicitar/): cualquier usuario autenticado y activo.
     - Escritura (POST, PUT, PATCH, DELETE): reservada exclusivamente al Administrador.
     """
     message = "Solo el Administrador puede gestionar los animales en adopción."
 
     def has_permission(self, request, view):
+        action = getattr(view, 'action', None)
+        if action == 'solicitar':
+            es_activo, _ = resolver_usuario_activo_y_rol(request.user)
+            return es_activo
+
         if request.method in SAFE_METHODS:
             return True
 

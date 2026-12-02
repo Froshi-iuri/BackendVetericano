@@ -769,4 +769,166 @@ class EmailVerificationAndSecurityLockoutTests(SimpleTestCase):
             self.assertIsNone(cache.get(f"login_lock_{email_test}"))
             self.assertIsNone(cache.get(f"login_fail_{email_test}"))
 
+    @patch("users.api.views.enviar_correo_transaccional_brevo")
+    @patch("users.api.serializers.Usuarios.objects")
+    def test_register_rejects_password_without_digit_and_duplicate_email(
+        self, mock_ser_usuarios, mock_brevo
+    ):
+        mock_ser_usuarios.filter.return_value.exists.return_value = False
+        resp_weak = self.client.post(
+            "/api/usuarios/register/solicitar-codigo/",
+            {
+                "email": "sinnumero@vetericano.com",
+                "identificacion": "1061555444",
+                "password": "PasswordSinDigito",
+                "nombre": "Laura",
+                "apellido": "Gomez",
+                "telefono": "3105556677",
+            },
+            format="json",
+        )
+        self.assertEqual(resp_weak.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("password", resp_weak.json())
+        mock_brevo.assert_not_called()
+
+        mock_ser_usuarios.filter.return_value.exists.return_value = True
+        resp_dup = self.client.post(
+            "/api/usuarios/register/solicitar-codigo/",
+            {
+                "email": "duplicado@vetericano.com",
+                "identificacion": "1061555444",
+                "password": "Password123",
+                "nombre": "Laura",
+                "apellido": "Gomez",
+                "telefono": "3105556677",
+            },
+            format="json",
+        )
+        self.assertEqual(resp_dup.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("email", resp_dup.json())
+        mock_brevo.assert_not_called()
+
+    def test_otp_confirmation_respects_original_ttl_and_handles_integrity_error(self):
+        email = "ttl.test@vetericano.com"
+        # Simular pre-registro creado hace más de 10 minutos (expirado)
+        cache.set(
+            f"registro_pendiente_{email}",
+            {
+                "codigo": "654321",
+                "intentos": 0,
+                "creado_en": int(time.time()) - 700,
+                "usuario": {
+                    "email": email,
+                    "identificacion": "1061999111",
+                    "password_hash": make_password("Password123"),
+                    "nombre": "Test",
+                    "apellido": "TTL",
+                    "telefono": "3001112233",
+                },
+            },
+            timeout=600,
+        )
+        resp_expired = self.client.post(
+            "/api/usuarios/register/confirmar-codigo/",
+            {"email": email, "codigo": "000000"},
+            format="json",
+        )
+        self.assertEqual(resp_expired.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIsNone(cache.get(f"registro_pendiente_{email}"))
+
+        # Simular carrera IntegrityError al crear usuario -> 400 controlado (nunca 500)
+        from django.db import IntegrityError
+
+        cache.set(
+            f"registro_pendiente_{email}",
+            {
+                "codigo": "654321",
+                "intentos": 0,
+                "creado_en": int(time.time()),
+                "usuario": {
+                    "email": email,
+                    "identificacion": "1061999111",
+                    "password_hash": make_password("Password123"),
+                    "nombre": "Test",
+                    "apellido": "Race",
+                    "telefono": "3001112233",
+                },
+            },
+            timeout=600,
+        )
+        with patch("users.api.views.Usuarios.objects") as mock_u, \
+                patch("users.api.views.Rol.objects") as mock_r, \
+                patch("users.api.views.transaction.atomic") as mock_atomic:
+            mock_u.filter.return_value.exists.return_value = False
+            mock_r.get_or_create.return_value = (SimpleNamespace(id_rol=4, nombre_rol="Peticionario"), False)
+            mock_atomic.return_value.__enter__ = MagicMock(return_value=None)
+            mock_atomic.return_value.__exit__ = MagicMock(return_value=False)
+            mock_u.create.side_effect = IntegrityError("duplicate key")
+
+            resp_race = self.client.post(
+                "/api/usuarios/register/confirmar-codigo/",
+                {"email": email, "codigo": "654321"},
+                format="json",
+            )
+        self.assertEqual(resp_race.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIsNone(cache.get(f"registro_pendiente_{email}"))
+
+    def test_smtp_fallback_fails_closed_without_env_password(self):
+        from users.services.email_service import _enviar_fallback_gmail_smtp
+
+        with patch.dict("os.environ", {"EMAIL_HOST_PASSWORD": ""}, clear=False):
+            res = _enviar_fallback_gmail_smtp(
+                "destino@vetericano.com",
+                "Destino",
+                "Prueba",
+                "<p>Hola</p>",
+            )
+        self.assertFalse(res.get("exito"))
+        self.assertIn("no configurado", res.get("error", "").lower())
+
+
+class PersistentGoogleSessionAndRefreshTests(SimpleTestCase):
+    def setUp(self):
+        self.client = APIClient()
+
+    @patch("users.api.token_refresh.Usuarios.objects")
+    def test_token_refresh_rotates_refresh_updates_photo_and_rejects_inactive(self, mock_objects):
+        vet = _build_fake_user(
+            id_usuario=77,
+            email="jdquintero@unicauca.edu.co",
+            id_rol=3,
+            nombre_rol="Veterinario",
+            activo=True,
+        )
+        vet.foto_perfil = "https://cdn.vetericano.test/vet77.jpg"
+        mock_objects.select_related.return_value.get.return_value = vet
+
+        from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
+
+        refresh_inicial = RefreshToken.for_user(vet)
+        resp_ok = self.client.post(
+            "/api/token/refresh/",
+            {"refresh": str(refresh_inicial)},
+            format="json",
+        )
+        self.assertEqual(resp_ok.status_code, status.HTTP_200_OK)
+        body = resp_ok.json()
+        self.assertIn("access", body)
+        self.assertIn("refresh", body)
+        self.assertNotEqual(body["refresh"], str(refresh_inicial))
+
+        access_decoded = AccessToken(body["access"])
+        self.assertEqual(access_decoded["id_rol"], 3)
+        self.assertEqual(access_decoded["foto_perfil"], "https://cdn.vetericano.test/vet77.jpg")
+
+        # Si el usuario se desactiva, el refresh almacenado en bóveda Google debe ser rechazado con 401
+        vet.activo = False
+        resp_inactive = self.client.post(
+            "/api/token/refresh/",
+            {"refresh": body["refresh"]},
+            format="json",
+        )
+        self.assertEqual(resp_inactive.status_code, status.HTTP_401_UNAUTHORIZED)
+
+
 

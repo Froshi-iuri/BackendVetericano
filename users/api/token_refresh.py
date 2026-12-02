@@ -30,10 +30,13 @@ class UsuariosTokenRefreshSerializer(TokenRefreshSerializer):
         if not user.activo:
             raise AuthenticationFailed("El usuario está desactivado.")
 
-        # Asegurar claims de rol actualizados si el usuario los tiene
+        # Asegurar claims de rol y foto actualizados si el usuario los tiene
         if hasattr(user, "id_rol") and user.id_rol:
             refresh["id_rol"] = user.id_rol.id_rol
             refresh["nombre_rol"] = getattr(user.id_rol, "nombre_rol", "")
+        foto_actual = getattr(user, "foto_perfil", None) or ""
+        refresh["foto_perfil"] = foto_actual
+        refresh["foto"] = foto_actual
 
         data = {"access": str(refresh.access_token)}
 

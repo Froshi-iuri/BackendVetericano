@@ -83,7 +83,9 @@ def _enviar_fallback_gmail_smtp(destinatario_email, destinatario_nombre, asunto,
     no está definida la variable BREVO_API_KEY en el archivo .env local.
     """
     remitente = os.environ.get("EMAIL_HOST_USER") or os.environ.get("DEFAULT_FROM_EMAIL") or "vetericano@gmail.com"
-    password_app = os.environ.get("EMAIL_HOST_PASSWORD") or "vfug poqj pzjv ssae"
+    password_app = (os.environ.get("EMAIL_HOST_PASSWORD") or "").strip()
+    if not password_app:
+        return {"exito": False, "error": "Servicio SMTP de respaldo no configurado."}
     host = os.environ.get("EMAIL_HOST") or "smtp.gmail.com"
     port = int(os.environ.get("EMAIL_PORT") or 587)
     if port == 465:

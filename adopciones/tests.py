@@ -6,6 +6,7 @@ para adopción y nunca las observaciones veterinarias. El Administrador conserva
 completo (incluye "No Disponible") que usa la gestión de adopciones de Angular.
 """
 
+from datetime import date, timedelta
 import json
 
 from django.test import TestCase
@@ -13,17 +14,24 @@ from rest_framework import status
 from rest_framework.test import APIRequestFactory, force_authenticate
 
 from adopciones.api.views import AdopcionAnimalViewSet
+from adopciones.models import SolicitudAdopcion
 from animales.models import Animal
+from clinica.models import HistoriaClinica
 from especies.models import Especie, Raza
 from users.models import Rol, Usuarios
 
 NOTA_CLINICA_DISPONIBLE = 'NOTA CLINICA PRIVADA: tratamiento antibiotico y control de herida'
 NOTA_CLINICA_PACIENTE = 'PACIENTE CLINICO PRIVADO: caso de maltrato en seguimiento'
 DESCRIPCION_ADOPCION = 'Jugueton y sociable, ideal para familias'
-CAMPOS_CONTRATO = {'id', 'nombre', 'raza', 'descripcion', 'imagen', 'estado', 'fecha'}
+CAMPOS_CONTRATO = {
+    'id', 'nombre', 'raza', 'descripcion', 'imagen', 'estado', 'fecha',
+    'sede', 'especie', 'sexo', 'edad', 'esterilizado', 'vacunado',
+    'ya_solicitado', 'historia_clinica',
+}
 
 lista = AdopcionAnimalViewSet.as_view({'get': 'list'})
 detalle = AdopcionAnimalViewSet.as_view({'get': 'retrieve', 'put': 'update'})
+solicitar = AdopcionAnimalViewSet.as_view({'post': 'solicitar'})
 
 
 class CatalogoAdopcionesPrivacidadTests(TestCase):
@@ -45,7 +53,9 @@ class CatalogoAdopcionesPrivacidadTests(TestCase):
         cls.disponible = Animal.objects.create(
             id_raza=cls.raza, nombre='QA_Disponible', caracteristicas=DESCRIPCION_ADOPCION,
             observaciones=NOTA_CLINICA_DISPONIBLE, disponible_adopcion=True, activo=True,
+            sexo='Macho', fecha_nacimiento=date.today() - timedelta(days=740), esterilizado=True,
         )
+        HistoriaClinica.objects.create(id_animal=cls.disponible, vacunas='Rabia y Polivalente')
         cls.paciente = Animal.objects.create(
             id_raza=cls.raza, nombre='QA_ClinicoPrivado', caracteristicas='cicatriz quirurgica',
             observaciones=NOTA_CLINICA_PACIENTE, disponible_adopcion=False, activo=True,
@@ -173,3 +183,48 @@ class CatalogoAdopcionesPrivacidadTests(TestCase):
                 )
                 force_authenticate(request, user=self.usuarios[id_rol])
                 self.assertEqual(detalle(request, pk=self.disponible.pk).status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_campos_enriquecidos_y_solicitud_adopcion_un_toque(self):
+        ciudadano = self.usuarios[4]
+        resp_inicial = self._get(lista, ciudadano)
+        item = next(a for a in resp_inicial.data if a['nombre'] == 'QA_Disponible')
+        self.assertEqual(item['sede'], 'Popayán - CBA')
+        self.assertEqual(item['especie'], 'Canino QA adopciones')
+        self.assertEqual(item['sexo'], 'Macho')
+        self.assertEqual(item['edad'], '2 años')
+        self.assertTrue(item['esterilizado'])
+        self.assertTrue(item['vacunado'])
+        self.assertFalse(item['ya_solicitado'])
+        self.assertEqual(item['historia_clinica']['especie'], 'Canino QA adopciones')
+        self.assertEqual(item['historia_clinica']['sexo'], 'Macho')
+        self.assertEqual(item['historia_clinica']['edad'], '2 años')
+        self.assertTrue(item['historia_clinica']['vacunado'])
+        self.assertTrue(item['historia_clinica']['esterilizado'])
+        self.assertNotIn(NOTA_CLINICA_DISPONIBLE, self._cuerpo(resp_inicial))
+
+        req_anon = APIRequestFactory().post(f'/api/adopciones/{self.disponible.pk}/solicitar/', {}, format='json')
+        self.assertIn(
+            solicitar(req_anon, pk=self.disponible.pk).status_code,
+            (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN),
+        )
+
+        req_ok = APIRequestFactory().post(f'/api/adopciones/{self.disponible.pk}/solicitar/', {}, format='json')
+        force_authenticate(req_ok, user=ciudadano)
+        resp_post = solicitar(req_ok, pk=self.disponible.pk)
+        self.assertEqual(resp_post.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(resp_post.data['ya_solicitado'])
+        self.assertEqual(SolicitudAdopcion.objects.filter(animal=self.disponible).count(), 1)
+
+        resp_tras_solicitar = self._get(lista, ciudadano)
+        item_actualizado = next(a for a in resp_tras_solicitar.data if a['nombre'] == 'QA_Disponible')
+        self.assertTrue(item_actualizado['ya_solicitado'])
+
+        req_dup = APIRequestFactory().post(f'/api/adopciones/{self.disponible.pk}/solicitar/', {}, format='json')
+        force_authenticate(req_dup, user=ciudadano)
+        resp_dup = solicitar(req_dup, pk=self.disponible.pk)
+        self.assertEqual(resp_dup.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertTrue(resp_dup.data['ya_solicitado'])
+
+        req_no_disp = APIRequestFactory().post(f'/api/adopciones/{self.paciente.pk}/solicitar/', {}, format='json')
+        force_authenticate(req_no_disp, user=ciudadano)
+        self.assertEqual(solicitar(req_no_disp, pk=self.paciente.pk).status_code, status.HTTP_404_NOT_FOUND)

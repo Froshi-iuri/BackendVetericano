@@ -1,7 +1,10 @@
 import hmac
+import logging
 import math
 import time
 import unicodedata
+
+logger = logging.getLogger(__name__)
 from django.contrib.auth.hashers import make_password
 from django.core.cache import cache
 from django.db import IntegrityError, transaction
@@ -217,19 +220,27 @@ class SolicitarCodigoRegistroView(generics.GenericAPIView):
                 )
 
             cache.delete(f'registro_pendiente_{email_key}')
+            logger.warning(
+                "Fallo enviando OTP de registro para %s: %s",
+                email_key,
+                resultado.get('error'),
+            )
+            msg_envio = 'No fue posible enviar el correo de verificación. Verifica que el correo exista e intenta nuevamente.'
             return Response(
                 {
-                    'error': 'No fue posible enviar el correo de verificación. Verifica que el correo exista.',
-                    'detail': resultado.get('error') or 'Error al enviar correo con Brevo.',
+                    'error': msg_envio,
+                    'detail': msg_envio,
                 },
                 status=status.HTTP_502_BAD_GATEWAY,
             )
-        except Exception as exc:
+        except Exception:
             cache.delete(f'registro_pendiente_{email_key}')
+            logger.exception("Error inesperado enviando OTP de registro para %s", email_key)
+            msg_interno = 'Error temporal al enviar el correo de verificación. Intenta nuevamente más tarde.'
             return Response(
                 {
-                    'error': f'Error técnico al enviar el correo de verificación: {str(exc)}',
-                    'detail': str(exc),
+                    'error': msg_interno,
+                    'detail': msg_interno,
                 },
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
@@ -260,6 +271,14 @@ class ConfirmarCodigoRegistroView(generics.GenericAPIView):
             msg = 'El código de verificación ha expirado o no existe un registro pendiente para este correo.'
             return Response({'error': msg, 'detail': msg}, status=status.HTTP_400_BAD_REQUEST)
 
+        ahora = int(time.time())
+        creado_en = int(pre_registro.get('creado_en') or ahora)
+        ttl_restante = OTP_TIMEOUT_SEGUNDOS - max(0, ahora - creado_en)
+        if ttl_restante <= 0:
+            cache.delete(f'registro_pendiente_{email_key}')
+            msg_exp = 'El código de verificación ha expirado. Solicita uno nuevo.'
+            return Response({'error': msg_exp, 'detail': msg_exp}, status=status.HTTP_400_BAD_REQUEST)
+
         codigo_guardado = str(pre_registro.get('codigo') or '').strip()
         intentos_actuales = int(pre_registro.get('intentos') or 0)
 
@@ -278,7 +297,7 @@ class ConfirmarCodigoRegistroView(generics.GenericAPIView):
 
             restantes = OTP_MAX_INTENTOS_FALLIDOS - nuevos_intentos
             pre_registro['intentos'] = nuevos_intentos
-            cache.set(f'registro_pendiente_{email_key}', pre_registro, timeout=OTP_TIMEOUT_SEGUNDOS)
+            cache.set(f'registro_pendiente_{email_key}', pre_registro, timeout=ttl_restante)
             msg_invalido = f'El código de verificación es incorrecto. Te quedan {restantes} intento(s).'
             return Response(
                 {'error': msg_invalido, 'detail': msg_invalido, 'intentos_restantes': restantes},
@@ -300,18 +319,23 @@ class ConfirmarCodigoRegistroView(generics.GenericAPIView):
             msg_id_dup = 'Ya existe un usuario registrado con este número de identificación.'
             return Response({'error': msg_id_dup, 'detail': msg_id_dup}, status=status.HTTP_400_BAD_REQUEST)
 
-        with transaction.atomic():
-            rol_peticionario, _ = Rol.objects.get_or_create(nombre_rol='Peticionario')
-            nuevo_usuario = Usuarios.objects.create(
-                email=email_real,
-                identificacion=identificacion_real,
-                password=datos_usuario['password_hash'],
-                nombre=datos_usuario.get('nombre') or '',
-                apellido=datos_usuario.get('apellido') or '',
-                telefono=datos_usuario.get('telefono'),
-                id_rol=rol_peticionario,
-                activo=True,
-            )
+        try:
+            with transaction.atomic():
+                rol_peticionario, _ = Rol.objects.get_or_create(nombre_rol='Peticionario')
+                nuevo_usuario = Usuarios.objects.create(
+                    email=email_real,
+                    identificacion=identificacion_real,
+                    password=datos_usuario['password_hash'],
+                    nombre=datos_usuario.get('nombre') or '',
+                    apellido=datos_usuario.get('apellido') or '',
+                    telefono=datos_usuario.get('telefono'),
+                    id_rol=rol_peticionario,
+                    activo=True,
+                )
+        except IntegrityError:
+            cache.delete(f'registro_pendiente_{email_key}')
+            msg_race = 'Ya existe un usuario registrado con este correo electrónico o número de identificación.'
+            return Response({'error': msg_race, 'detail': msg_race}, status=status.HTTP_400_BAD_REQUEST)
 
         cache.delete(f'registro_pendiente_{email_key}')
         cache.delete(f'registro_cooldown_{email_key}')

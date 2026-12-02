@@ -51,10 +51,13 @@ class RegisterCustomSerializer(serializers.ModelSerializer):
         """Valida que la contraseña cumpla con las reglas de negocio de seguridad."""
         if len(value) < 8:
             raise serializers.ValidationError("La contraseña debe tener al menos 8 caracteres.")
-        
+
         if not re.search(r'[A-Z]', value):
             raise serializers.ValidationError("La contraseña debe incluir al menos una letra mayúscula.")
-            
+
+        if not re.search(r'[0-9]', value):
+            raise serializers.ValidationError("La contraseña debe incluir al menos un número.")
+
         return value
     # AnaC
 
@@ -275,6 +278,7 @@ class UsuariosSerializer(serializers.ModelSerializer):
     def update(self, instance, validated_data):
         raw_password = (validated_data.pop('password', None) or '').strip()
         if raw_password:
+            RegisterCustomSerializer().validate_password(raw_password)
             validated_data['password'] = make_password(raw_password)
         return super().update(instance, validated_data)
 
