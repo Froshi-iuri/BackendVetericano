@@ -577,7 +577,7 @@ class PostgresDetectarDuplicadosCiudadanoTests(VetericanoTransactionTestCase):
         url_foto = 'https://res.cloudinary.com/vet-test/image/upload/v1700000000/animal_test.jpg'
         url_miniatura_esperada = (
             'https://res.cloudinary.com/vet-test/image/upload/'
-            'c_limit,w_1280,h_1280,q_auto,f_auto/v1700000000/animal_test.jpg'
+            'e_blur_faces/c_limit,w_1280,h_1280,q_auto,f_auto/v1700000000/animal_test.jpg'
         )
         url_video = 'https://res.cloudinary.com/vet-test/video/upload/v1700000000/clip.mp4'
 
@@ -663,7 +663,7 @@ class PostgresDetectarDuplicadosCiudadanoTests(VetericanoTransactionTestCase):
         url_video = 'https://res.cloudinary.com/vet-test/video/upload/v1700000000/clip.mp4'
         url_miniatura_esperada = (
             'https://res.cloudinary.com/vet-test/image/upload/'
-            'c_limit,w_1280,h_1280,q_auto,f_auto/v1700000000/animal_a.jpg'
+            'e_blur_faces/c_limit,w_1280,h_1280,q_auto,f_auto/v1700000000/animal_a.jpg'
         )
         ciudadano_b = self._crear_usuario(
             self.rol_ciudadano,
@@ -739,7 +739,9 @@ class PostgresDetectarDuplicadosCiudadanoTests(VetericanoTransactionTestCase):
         self.assertNotIn(url_img_a, cuerpo_b)
         self.assertNotIn(radicado_a, cuerpo_b)
         self.assertNotIn('id_peticion', cuerpo_b)
-        self.assertNotIn(str(pet_id), cuerpo_b)
+        self.assertEqual(set(cand), {
+            'coincidencia_texto', 'coincidencia_gps', 'cercania', 'similitud', 'foto', 'tiene_fotografia',
+        })
 
         conteos_despues = {m.__name__: m.objects.count() for m in modelos_monitoreados}
         self.assertEqual(conteos_despues, conteos_antes)
@@ -750,7 +752,7 @@ class PostgresDetectarDuplicadosCiudadanoTests(VetericanoTransactionTestCase):
         url_img_con_aut = 'https://res.cloudinary.com/vet-test/image/upload/v1700000000/orden_con_aut.jpg'
         url_miniatura_orden = (
             'https://res.cloudinary.com/vet-test/image/upload/'
-            'c_limit,w_1280,h_1280,q_auto,f_auto/v1700000000/orden_con_aut.jpg'
+            'e_blur_faces/c_limit,w_1280,h_1280,q_auto,f_auto/v1700000000/orden_con_aut.jpg'
         )
         desc_consulta_orden = (
             'Felino atrapado en alcantarilla profunda del barrio universitario caso_orden_sin_foto'
@@ -990,7 +992,7 @@ class PostgresDetectarDuplicadosCiudadanoTests(VetericanoTransactionTestCase):
         url_si_aut = 'https://res.cloudinary.com/vet-test/image/upload/v1700000000/si_autorizada.jpg'
         miniatura_si = (
             'https://res.cloudinary.com/vet-test/image/upload/'
-            'c_limit,w_1280,h_1280,q_auto,f_auto/v1700000000/si_autorizada.jpg'
+            'e_blur_faces/c_limit,w_1280,h_1280,q_auto,f_auto/v1700000000/si_autorizada.jpg'
         )
 
         pet = self._crear_peticion(

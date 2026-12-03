@@ -60,7 +60,7 @@ URL_REVOCADA = 'https://res.cloudinary.com/vet-test/image/upload/v1700000105/mis
 
 MINIATURA_MISMO_1 = (
     'https://res.cloudinary.com/vet-test/image/upload/'
-    'e_blur_faces/c_fill,g_auto,w_480,h_360,q_auto,f_auto/v1700000101/mismo_animal_1.png'
+    'e_blur_faces/c_limit,w_1280,h_1280,q_auto,f_auto/v1700000101/mismo_animal_1.png'
 )
 
 LAT_BASE = 2.4448000
