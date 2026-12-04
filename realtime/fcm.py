@@ -129,14 +129,14 @@ def _enviar_lote(trabajos, sesion=None):
             try:
                 resp = sesion.post(url, json=construir_mensaje(token, item), timeout=TIMEOUT_SEGUNDOS)
             except Exception as exc:
-                logger.warning('FCM: error de red (token …%s): %s', token[-6:], type(exc).__name__)
+                logger.warning('FCM: error de red: %s', type(exc).__name__)
                 continue
             if resp.status_code == 200:
                 enviados += 1
             elif _es_token_invalido(resp):
                 invalidos.append(token)
             else:
-                logger.warning('FCM: respuesta %s (token …%s)', resp.status_code, token[-6:])
+                logger.warning('FCM: respuesta HTTP %s', resp.status_code)
         if invalidos:
             from realtime.models import DispositivoFCM
 

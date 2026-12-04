@@ -3,6 +3,7 @@ from django.urls import path
 from triaje_ia.views import (
     TriajeDecisionPeticionView,
     TriajeDetallePeticionView,
+    TriajeDiagnosticoView,
     TriajeInternoCargaVeterinariosView,
     TriajeInternoContextoPeticionView,
     TriajeInternoDuplicadosView,
@@ -45,6 +46,7 @@ urlpatterns = [
         name='triaje-interno-reintentar-pendientes',
     ),
     # Endpoints de consulta/operación para roles Jurídico y Administrador (JWT)
+    path('diagnostico/', TriajeDiagnosticoView.as_view(), name='triaje-diagnostico'),
     path(
         'peticiones/<int:id_peticion>/',
         TriajeDetallePeticionView.as_view(),

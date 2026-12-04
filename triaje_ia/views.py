@@ -1,4 +1,3 @@
-from django.conf import settings
 from django.http import HttpResponse
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
@@ -10,6 +9,7 @@ from peticiones.services.duplicados_service import PeticionNoEncontradaError
 from triaje_ia.authentication import TriajeServiceTokenAuthentication
 from triaje_ia.models import TriajePeticion
 from triaje_ia.permissions import EsJuridicoOAdminTriaje, EsServicioTriaje
+from triaje_ia.recovery import diagnostico_recuperador
 from triaje_ia.serializers import (
     TriajeDecisionInputSerializer,
     TriajeDuplicadosInputSerializer,
@@ -21,6 +21,7 @@ from triaje_ia.services import (
     StaleTriajeCallbackError,
     TriajeDecisionInvalidaError,
     TriajeNoEncontradoError,
+    automatizacion_triaje_activa,
     calcular_carga_veterinarios,
     construir_payload_peticion_triaje,
     ejecutar_deteccion_duplicados_triaje,
@@ -193,6 +194,13 @@ class TriajeInternoReintentarPendientesView(_VistaInternaTriajeBase):
         )
 
 
+class TriajeDiagnosticoView(APIView):
+    permission_classes = [IsAuthenticated, EsJuridicoOAdminTriaje]
+
+    def get(self, request):
+        return Response(diagnostico_recuperador())
+
+
 class TriajeDetallePeticionView(APIView):
     """
     GET /api/triaje-ia/peticiones/<id_peticion>/
@@ -202,7 +210,7 @@ class TriajeDetallePeticionView(APIView):
     permission_classes = [IsAuthenticated, EsJuridicoOAdminTriaje]
 
     def get(self, request, id_peticion):
-        automatizacion_activa = bool(getattr(settings, 'TRIAJE_N8N_ACTIVO', False))
+        automatizacion_activa = automatizacion_triaje_activa()
         peticion = Peticiones.objects.select_related('responsable').filter(pk=id_peticion).first()
         if not peticion:
             return Response(
@@ -248,7 +256,7 @@ class TriajeDetallePeticionView(APIView):
 class TriajeReintentarPeticionView(APIView):
     """
     POST /api/triaje-ia/peticiones/<id_peticion>/reintentar/
-    Permite a Administrador o Jurídico reencolar manualmente el análisis de triaje en n8n.
+    Permite a Administrador o Jurídico reencolar el análisis con el motor activo.
     """
 
     permission_classes = [IsAuthenticated, EsJuridicoOAdminTriaje]
@@ -261,7 +269,7 @@ class TriajeReintentarPeticionView(APIView):
                 status=status.HTTP_404_NOT_FOUND,
             )
         self.check_object_permissions(request, peticion)
-        automatizacion_activa = bool(getattr(settings, 'TRIAJE_N8N_ACTIVO', False))
+        automatizacion_activa = automatizacion_triaje_activa()
         if not automatizacion_activa:
             return Response(
                 {

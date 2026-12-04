@@ -635,6 +635,70 @@ class Dinov2EndpointCiudadanoYJuridicoTests(SimpleTestCase):
             self.assertNotIn(campo_privado, c0)
             self.assertNotIn(campo_privado, c1)
 
+    @override_settings(DUPLICADOS_IA_DINOV2_ACTIVA=True, DUPLICADOS_CIUDADANO_FOTO_ACTIVA=True)
+    @patch('peticiones.services.duplicados_ciudadano_service.obtener_urls_autorizadas')
+    @patch('peticiones.services.duplicados_ciudadano_service.detectar_duplicados_desde_solicitud')
+    def test_ciudadano_dinov2_prioriza_candidato_con_foto_autorizada_en_mismo_nivel(
+        self,
+        mock_detector,
+        mock_autorizadas,
+    ):
+        url_aut = 'https://res.cloudinary.com/demo/image/upload/v1/autorizada_b.jpg'
+        url_no_aut = 'https://res.cloudinary.com/demo/image/upload/v1/no_autorizada_a.jpg'
+        mock_autorizadas.return_value = {20: {url_aut}}
+        mock_detector.return_value = {
+            'advertencia_duplicado': True,
+            'posible_duplicado': True,
+            'total_candidatos': 2,
+            'posibles_duplicados': [
+                {
+                    'id_peticion': 10,
+                    'coincidencia_texto': False,
+                    'coincidencia_gps': True,
+                    'distancia_metros': 20.0,
+                    'coincidencia_imagen': True,
+                    'similitud_imagen': 0.88,
+                    'porcentaje_similitud_visual': 88.0,
+                    'metodo_imagen': 'dinov2_small',
+                    'foto': url_no_aut,
+                    'fotos': [url_no_aut],
+                },
+                {
+                    'id_peticion': 20,
+                    'coincidencia_texto': False,
+                    'coincidencia_gps': True,
+                    'distancia_metros': 30.0,
+                    'coincidencia_imagen': True,
+                    'similitud_imagen': 0.84,
+                    'porcentaje_similitud_visual': 84.0,
+                    'metodo_imagen': 'dinov2_small',
+                    'foto': url_aut,
+                    'fotos': [url_aut],
+                },
+            ],
+        }
+
+        request = self.factory.post(
+            '/api/peticiones/detectar-duplicados-ciudadano/',
+            {
+                'descripcion': '',
+                'latitud': 2.444814,
+                'longitud': -76.614739,
+                'foto': 'https://res.cloudinary.com/demo/image/upload/v1/nueva.jpg',
+            },
+            format='json',
+        )
+        force_authenticate(request, user=self.ciudadano)
+        response = DetectarDuplicadosCiudadanoView.as_view()(request)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        c0, c1 = response.data['posibles_duplicados']
+        self.assertTrue(c0['tiene_fotografia'])
+        self.assertEqual(c0['porcentaje_similitud_visual'], 84.0)
+        self.assertIn('e_blur_faces/', c0['foto'])
+        self.assertFalse(c1['tiene_fotografia'])
+        self.assertIsNone(c1['foto'])
+
     @patch('peticiones.api.views.detectar_duplicados_desde_solicitud')
     def test_endpoint_interno_reenvia_usar_dinov2_y_umbral_cuando_se_envian(self, mock_detector):
         mock_detector.return_value = {

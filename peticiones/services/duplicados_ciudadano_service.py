@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 MAX_CANDIDATOS_CIUDADANO = 5
 UMBRAL_CERCANIA_MUY_CERCA_METROS = 50.0
 UMBRAL_SIMILITUD_ALTA = 0.60
-TRANSFORMACION_MINIATURA_CIUDADANO = 'c_limit,w_1280,h_1280,q_auto,f_auto'
+TRANSFORMACION_MINIATURA_CIUDADANO = 'e_blur_faces/c_limit,w_1280,h_1280,q_auto,f_auto'
 MENSAJE_CON_DUPLICADOS = 'Se encontraron reportes similares.'
 MENSAJE_SIN_DUPLICADOS = 'No se encontraron reportes similares.'
 
@@ -103,7 +103,7 @@ def _construir_miniatura_ciudadano(
     """
     Valida una URL Cloudinary mediante `url_imagen_cloudinary_apta` y construye
     únicamente una miniatura derivada con `TRANSFORMACION_MINIATURA_CIUDADANO`
-    (`e_blur_faces/c_fill,g_auto,w_480,h_360,q_auto,f_auto`).
+    con proporciones conservadas y hasta 1280 píxeles para el visor móvil.
 
     Nota de seguridad: el encadenado `e_blur_faces/...` difumina rostros humanos
     detectados como defensa adicional en profundidad, pero NO garantiza por sí
@@ -364,12 +364,12 @@ def detectar_duplicados_ciudadano(
             key=lambda c: (
                 not c.get('coincidencia_imagen', False),
                 not c.get('coincidencia_gps', False),
+                not c['tiene_fotografia'],
                 -(
                     float(c['porcentaje_similitud_visual'])
                     if c.get('porcentaje_similitud_visual') is not None
                     else -1.0
                 ),
-                not c['tiene_fotografia'],
             ),
         )
     else:
