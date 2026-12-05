@@ -39,6 +39,9 @@ CATALOGO = {
     'catalogo.clinico_actualizado': 'clinica',
     # Adopciones y voluntariado
     'adopcion.catalogo_actualizado': 'adopciones',
+    'adopcion.solicitud_recibida': 'adopciones',
+    'adopcion.solicitud_rechazada': 'adopciones',
+    'adopcion.publicacion_cerrada': 'adopciones',
     'voluntariado.postulacion_creada': 'voluntariado',
     'voluntariado.postulacion_resuelta': 'voluntariado',
     'voluntariado.evento_actualizado': 'voluntariado',

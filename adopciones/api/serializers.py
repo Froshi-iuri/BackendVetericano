@@ -1,84 +1,235 @@
-from rest_framework import serializers
-from animales.models import Animal
-from especies.models import Raza
-from datetime import date
+"""Serializadores de salida del módulo de adopciones."""
 
-class AdopcionAnimalSerializer(serializers.ModelSerializer):
-    # Definimos los campos exactamente como los envía y espera el frontend
-    id = serializers.IntegerField(source='id_animal', read_only=True)
-    raza = serializers.CharField(required=False, allow_blank=True)
-    descripcion = serializers.CharField(required=False, allow_blank=True)
-    imagen = serializers.CharField(source='foto_url', required=False, allow_blank=True)
-    estado = serializers.CharField(required=False, allow_blank=True)
-    fecha = serializers.CharField(required=False, allow_blank=True)
+from django.utils import timezone
+from rest_framework import serializers
+
+from adopciones.models import PublicacionAdopcion, SolicitudAdopcion
+from adopciones.servicios import BLOQUEO_TRAS_RECHAZO, edad_texto
+from users.api.permissions import es_admin_o_juridico, es_juridico, es_veterinario
+
+_MENSAJES_ESTADO = {
+    SolicitudAdopcion.PENDIENTE: 'En revisión',
+    SolicitudAdopcion.RECHAZADA: 'No fue aceptada',
+    SolicitudAdopcion.CERRADA: 'Este animal ya no se encuentra en adopción',
+}
+
+
+def _nombre_completo(usuario):
+    if not usuario:
+        return ''
+    return f"{usuario.nombre or ''} {usuario.apellido or ''}".strip() or (usuario.nombre or '')
+
+
+def _usuario_resumen(usuario):
+    if not usuario:
+        return None
+    return {'id': usuario.id_usuario, 'nombre': _nombre_completo(usuario)}
+
+
+def _datos_animal(animal):
+    raza_obj = getattr(animal, 'id_raza', None)
+    especie_obj = getattr(raza_obj, 'id_especie', None) if raza_obj else None
+    return {
+        'id': animal.id_animal,
+        'nombre': animal.nombre,
+        'raza': raza_obj.nombre if raza_obj else 'Desconocida',
+        'especie': especie_obj.nombre if especie_obj else '',
+        'sexo': animal.sexo or '',
+        'edad': edad_texto(animal.fecha_nacimiento),
+    }
+
+
+def _imagenes_publicacion(publicacion):
+    if not publicacion:
+        return []
+    return [url for url in (publicacion.foto_1_url, publicacion.foto_2_url) if url]
+
+
+class AdopcionCatalogoSerializer(serializers.Serializer):
+    """Representación de un animal publicado en el catálogo de adopciones."""
+
+    def to_representation(self, animal):
+        lista_pub = getattr(animal, 'publicacion_activa_lista', None)
+        if lista_pub is None:
+            publicacion = (
+                animal.publicaciones_adopcion
+                .filter(estado=PublicacionAdopcion.PUBLICADA)
+                .first()
+            )
+        else:
+            publicacion = lista_pub[0] if lista_pub else None
+
+        imagenes = _imagenes_publicacion(publicacion)
+        fecha_str = ''
+        if publicacion and publicacion.fecha_publicacion:
+            fecha_str = publicacion.fecha_publicacion.strftime('%Y-%m-%d')
+
+        request = self.context.get('request')
+        usuario = getattr(request, 'user', None) if request else None
+        puede_retirar = bool(
+            publicacion is not None and (
+                es_juridico(usuario)
+                or (es_veterinario(usuario) and publicacion.publicado_por_id == usuario.id_usuario)
+            )
+        )
+
+        datos = _datos_animal(animal)
+        datos.update({
+            'descripcion': publicacion.descripcion if publicacion else '',
+            'imagen': imagenes[0] if imagenes else '',
+            'imagenes': imagenes,
+            'estado': 'Disponible',
+            'fecha': fecha_str,
+            'publicacion_id': publicacion.pk if publicacion else None,
+            'puede_retirar': puede_retirar,
+        })
+
+        if es_admin_o_juridico(usuario):
+            pendientes = getattr(publicacion, 'pendientes', None) if publicacion else 0
+            if pendientes is None and publicacion is not None:
+                pendientes = publicacion.solicitudes.filter(
+                    estado=SolicitudAdopcion.PENDIENTE,
+                ).count()
+            datos['solicitudes_pendientes'] = int(pendientes or 0)
+
+        return datos
+
+
+class PublicacionResumenSerializer(serializers.ModelSerializer):
+    """Resumen de publicación de adopción para gestión administrativa y jurídica."""
+
+    animal = serializers.SerializerMethodField()
+    imagenes = serializers.SerializerMethodField()
+    publicado_por = serializers.SerializerMethodField()
+    cerrada_por = serializers.SerializerMethodField()
+    total_solicitudes = serializers.SerializerMethodField()
+    solicitudes_pendientes = serializers.SerializerMethodField()
 
     class Meta:
-        model = Animal
-        fields = ['id', 'nombre', 'raza', 'descripcion', 'imagen', 'estado', 'fecha']
+        model = PublicacionAdopcion
+        fields = [
+            'id',
+            'animal',
+            'imagenes',
+            'descripcion',
+            'estado',
+            'publicado_por',
+            'fecha_publicacion',
+            'cerrada_por',
+            'fecha_cierre',
+            'motivo_cierre',
+            'total_solicitudes',
+            'solicitudes_pendientes',
+        ]
+        read_only_fields = fields
 
-    def to_representation(self, instance):
-        """Al enviar al frontend, formateamos exactamente al formato que esperan"""
-        fecha_str = ""
-        if instance.fecha_ingreso:
-            # Formato similar a "Oct 6, 2026" o YYYY-MM-DD
-            fecha_str = instance.fecha_ingreso.strftime("%Y-%m-%d")
+    def get_animal(self, obj):
+        return _datos_animal(obj.animal)
 
-        # La descripción es la del catálogo de adopción, que create/update guardan en
-        # 'caracteristicas'. Nunca se devuelven 'observaciones' (notas veterinarias): si el
-        # Administrador las recibiera, al reenviar el formulario en un PUT quedarían publicadas.
-        descripcion = instance.caracteristicas or ""
+    def get_imagenes(self, obj):
+        return _imagenes_publicacion(obj)
 
+    def get_publicado_por(self, obj):
+        return _usuario_resumen(obj.publicado_por)
+
+    def get_cerrada_por(self, obj):
+        return _usuario_resumen(obj.cerrada_por)
+
+    def get_total_solicitudes(self, obj):
+        valor = getattr(obj, 'total_solicitudes', None)
+        if valor is not None:
+            return int(valor)
+        return obj.solicitudes.count()
+
+    def get_solicitudes_pendientes(self, obj):
+        valor = getattr(obj, 'solicitudes_pendientes', None)
+        if valor is not None:
+            return int(valor)
+        return obj.solicitudes.filter(estado=SolicitudAdopcion.PENDIENTE).count()
+
+
+class SolicitanteSerializer(serializers.ModelSerializer):
+    """Datos de una solicitud de adopción visibles para Administrador y Jurídico."""
+
+    nombre = serializers.CharField(source='nombre_adoptante', read_only=True)
+    correo = serializers.EmailField(source='correo_adoptante', read_only=True)
+    respondida_por = serializers.SerializerMethodField()
+
+    class Meta:
+        model = SolicitudAdopcion
+        fields = [
+            'id',
+            'nombre',
+            'cedula',
+            'telefono',
+            'correo',
+            'mensaje',
+            'fecha_solicitud',
+            'estado',
+            'fecha_respuesta',
+            'respondida_por',
+        ]
+        read_only_fields = fields
+
+    def get_respondida_por(self, obj):
+        if not obj.respondida_por:
+            return None
+        return _nombre_completo(obj.respondida_por)
+
+
+class PublicacionDetalleSerializer(PublicacionResumenSerializer):
+    """Detalle de publicación con la lista de solicitantes (pendientes primero)."""
+
+    solicitudes = serializers.SerializerMethodField()
+
+    class Meta(PublicacionResumenSerializer.Meta):
+        fields = PublicacionResumenSerializer.Meta.fields + ['solicitudes']
+        read_only_fields = fields
+
+    def get_solicitudes(self, obj):
+        # El orden (pendientes primero, luego las más recientes) lo da el Prefetch de la vista.
+        return SolicitanteSerializer(obj.solicitudes.all(), many=True).data
+
+
+class MiSolicitudSerializer(serializers.ModelSerializer):
+    """Vista de las solicitudes propias del ciudadano sin datos de terceros."""
+
+    mensaje_estado = serializers.SerializerMethodField()
+    disponible_desde = serializers.SerializerMethodField()
+    animal = serializers.SerializerMethodField()
+
+    class Meta:
+        model = SolicitudAdopcion
+        fields = [
+            'id',
+            'estado',
+            'mensaje_estado',
+            'fecha_solicitud',
+            'fecha_respuesta',
+            'disponible_desde',
+            'animal',
+        ]
+        read_only_fields = fields
+
+    def get_mensaje_estado(self, obj):
+        return _MENSAJES_ESTADO.get(obj.estado, obj.estado)
+
+    def get_disponible_desde(self, obj):
+        if obj.estado != SolicitudAdopcion.RECHAZADA or not obj.fecha_respuesta:
+            return None
+        desbloqueo = obj.fecha_respuesta + BLOQUEO_TRAS_RECHAZO
+        if desbloqueo > timezone.now():
+            return desbloqueo.isoformat()
+        return None
+
+    def get_animal(self, obj):
+        imagen = ''
+        if obj.publicacion and obj.publicacion.foto_1_url:
+            imagen = obj.publicacion.foto_1_url
+        elif obj.animal and obj.animal.foto_url:
+            imagen = obj.animal.foto_url
         return {
-            'id': instance.id_animal,
-            'nombre': instance.nombre,
-            'raza': instance.id_raza.nombre if instance.id_raza else "Desconocida",
-            'descripcion': descripcion,
-            'imagen': instance.foto_url or "",
-            'estado': "Disponible" if instance.disponible_adopcion else "No Disponible",
-            'fecha': fecha_str
+            'id': obj.animal_id,
+            'nombre': obj.animal.nombre if obj.animal else '',
+            'imagen': imagen,
         }
-
-    def create(self, validated_data):
-        raza_nombre = validated_data.pop('raza', 'Mestizo')
-        descripcion = validated_data.pop('descripcion', '')
-        estado = validated_data.pop('estado', 'Disponible')
-        # Ignoramos la fecha del frontend por ser texto localizado complejo y ponemos la actual
-        validated_data.pop('fecha', None)
-
-        # Buscar raza o usar la primera que exista como fallback (ya que id_raza no es null)
-        raza_obj = Raza.objects.filter(nombre__icontains=raza_nombre).first()
-        if not raza_obj:
-            raza_obj = Raza.objects.first()
-
-        disponible = (estado.lower() == 'disponible')
-
-        animal = Animal.objects.create(
-            id_raza=raza_obj,
-            caracteristicas=descripcion,
-            disponible_adopcion=disponible,
-            fecha_ingreso=date.today(),
-            **validated_data
-        )
-        return animal
-
-    def update(self, instance, validated_data):
-        raza_nombre = validated_data.pop('raza', None)
-        if raza_nombre:
-            raza_obj = Raza.objects.filter(nombre__icontains=raza_nombre).first()
-            if raza_obj:
-                instance.id_raza = raza_obj
-
-        if 'descripcion' in validated_data:
-            instance.caracteristicas = validated_data.pop('descripcion')
-
-        if 'estado' in validated_data:
-            estado = validated_data.pop('estado')
-            instance.disponible_adopcion = (estado.lower() == 'disponible')
-
-        validated_data.pop('fecha', None) # Ignoramos fecha
-
-        for attr, value in validated_data.items():
-            setattr(instance, attr, value)
-
-        instance.save()
-        return instance
