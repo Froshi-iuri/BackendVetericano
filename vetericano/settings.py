@@ -293,6 +293,7 @@ REST_FRAMEWORK = {
     'DEFAULT_THROTTLE_RATES': {
         'duplicados_ciudadano_rafaga': '10/min',
         'duplicados_ciudadano_sostenido': '60/hour',
+        'adopcion_solicitud': '10/min',
     },
 }
 
