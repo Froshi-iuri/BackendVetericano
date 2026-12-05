@@ -223,7 +223,7 @@ class AuditoriaSeguridadHTTPTestCase(SimpleTestCase):
             (ProcedimientoRealizadoViewSet.as_view({"get": "list"}), "GET", "/api/examenes-clinicos/procedimientos/", {}),
             (AnimalViewSet.as_view({"get": "list"}), "GET", "/api/animales/animales/", {}),
             # Mutaciones de Adopciones y Voluntariado y consulta de postulados
-            (AdopcionAnimalViewSet.as_view({"post": "create"}), "POST", "/api/adopciones/", {}),
+            (AdopcionAnimalViewSet.as_view({"post": "publicar"}), "POST", "/api/adopciones/1/publicar/", {"pk": 1}),
             (EventoVoluntariadoViewSet.as_view({"post": "create"}), "POST", "/api/eventos-voluntariado/", {}),
             (EventoVoluntariadoViewSet.as_view({"get": "postulados"}), "GET", "/api/eventos-voluntariado/1/postulados/", {"pk": 1}),
             (EventoVoluntariadoViewSet.as_view({"post": "postularse"}), "POST", "/api/eventos-voluntariado/1/postularse/", {"pk": 1}),
@@ -817,23 +817,21 @@ class AuditoriaSeguridadHTTPTestCase(SimpleTestCase):
     def test_15_adopciones_y_voluntariado_restricciones_por_rol(self):
         """
         Comprueba que:
-        - En /api/adopciones/: cualquier usuario (o anónimo) puede hacer GET, pero solo Administrador (1)
-          puede hacer POST, PUT, PATCH, DELETE (Jurídico, Veterinario y Peticionario reciben 403).
+        - En /api/adopciones/: el catálogo es de solo lectura para todos (no existen POST, PUT, PATCH
+          ni DELETE). Publicar, retirar y solicitar son acciones propias con sus permisos
+          (cubiertas en adopciones/tests_publicacion.py).
         - En /api/eventos-voluntariado/: cualquier usuario puede hacer GET y POST a /postularse/,
           pero solo Administrador (1) puede crear/editar/eliminar eventos o consultar /postulados/
           y /api/postulaciones-voluntariado/ (Jurídico, Veterinario y Peticionario reciben 403).
         """
-        adop_write = AdopcionAnimalViewSet.as_view({"post": "create", "patch": "partial_update", "delete": "destroy"})
+        for accion in ("create", "update", "partial_update", "destroy"):
+            self.assertFalse(hasattr(AdopcionAnimalViewSet, accion), f"El catálogo no debe exponer {accion}")
+
         ev_write = EventoVoluntariadoViewSet.as_view({"post": "create", "patch": "partial_update", "delete": "destroy"})
         ev_postulados = EventoVoluntariadoViewSet.as_view({"get": "postulados"})
         postulaciones_list = PostulacionVoluntariadoViewSet.as_view({"get": "list"})
 
         for u in (self.juridico, self.vet1, self.pet1):
-            # Adopciones mutaciones -> 403
-            self.assertEqual(self._dispatch(adop_write, "POST", "/api/adopciones/", user=u, data={}).status_code, status.HTTP_403_FORBIDDEN)
-            self.assertEqual(self._dispatch(adop_write, "PATCH", "/api/adopciones/1/", user=u, data={}, pk=1).status_code, status.HTTP_403_FORBIDDEN)
-            self.assertEqual(self._dispatch(adop_write, "DELETE", "/api/adopciones/1/", user=u, pk=1).status_code, status.HTTP_403_FORBIDDEN)
-
             # Voluntariado mutaciones y consulta de postulados -> 403
             self.assertEqual(self._dispatch(ev_write, "POST", "/api/eventos-voluntariado/", user=u, data={}).status_code, status.HTTP_403_FORBIDDEN)
             self.assertEqual(self._dispatch(ev_write, "PATCH", "/api/eventos-voluntariado/1/", user=u, data={}, pk=1).status_code, status.HTTP_403_FORBIDDEN)
