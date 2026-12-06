@@ -60,6 +60,7 @@ class SeguimientoHospitalarioSerializer(serializers.ModelSerializer):
 
 
 from django.db import transaction
+from animales.fotos import normalizar_foto_animal
 from animales.models import Animal, Responsables, AnimalResponsable
 from especies.models import Especie, Raza
 from datetime import datetime
@@ -180,6 +181,14 @@ class ExpedienteCompletoSerializer(serializers.Serializer):
 
         self._validar_medicamentos_tratamientos(attrs)
         self._validar_consumo_kit(attrs)
+
+        # Si el animal es nuevo y trae foto, se sube antes de escribir en la base de datos.
+        if not tiene_id_animal and isinstance(animal_data, dict):
+            foto_cruda = animal_data.get('fotoUrl') or animal_data.get('foto_url') or animal_data.get('foto') or ''
+            if isinstance(foto_cruda, str) and foto_cruda.strip():
+                animal_normalizado = dict(animal_data)
+                animal_normalizado['fotoUrl'] = normalizar_foto_animal(foto_cruda)
+                attrs['animal'] = animal_normalizado
 
         return attrs
 
@@ -406,6 +415,8 @@ class ExpedienteCompletoSerializer(serializers.Serializer):
                     raza_obj = Raza.objects.create(nombre=raza_nombre, id_especie=especie_obj)
 
                 # 2. Crear nuevo Animal
+                # validate() ya subió la foto a Cloudinary y dejó la URL en 'fotoUrl'.
+                foto_url = animal_data.get('fotoUrl') or ''
                 animal_obj = Animal.objects.create(
                     id_raza=raza_obj,
                     nombre=animal_data.get('nombre', 'Sin Nombre'),
@@ -414,7 +425,7 @@ class ExpedienteCompletoSerializer(serializers.Serializer):
                     peso=animal_data.get('peso') if animal_data.get('peso') else None,
                     observaciones=animal_data.get('descripcionBreve', ''),
                     caracteristicas=animal_data.get('caracteristicasEspeciales', ''),
-                    foto_url=animal_data.get('fotoUrl', '')
+                    foto_url=foto_url
                 )
             else:
                 # Si el animal ya existe, actualizar peso si viene un dato nuevo
