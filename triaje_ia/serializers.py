@@ -1,4 +1,3 @@
-from django.conf import settings
 from django.db import connection, connections
 from rest_framework import serializers
 
@@ -6,7 +5,7 @@ from peticiones.models import PeticionPosibleDuplicado
 from peticiones.services.duplicados_service import extraer_fotografias_peticion
 from peticiones.utils import detectar_tipo_archivo
 from triaje_ia.models import TriajePeticion
-from triaje_ia.services import normalizar_prioridad_sugerida
+from triaje_ia.services import automatizacion_triaje_activa, normalizar_prioridad_sugerida
 
 
 def tabla_triaje_disponible() -> bool:
@@ -99,7 +98,7 @@ def construir_resumen_triaje_tarjeta(obj):
         return None
     return {
         'id_triaje': obj.id_triaje,
-        'automatizacion_activa': bool(getattr(settings, 'TRIAJE_N8N_ACTIVO', False)),
+        'automatizacion_activa': automatizacion_triaje_activa(),
         'puede_reintentar': calcular_puede_reintentar_triaje(obj),
         'estado_envio': obj.estado_envio,
         'estado_analisis': obj.estado_analisis,
@@ -310,7 +309,7 @@ class TriajePeticionSerializer(serializers.ModelSerializer):
         return _nombre_usuario_triaje(user_obj)
 
     def get_automatizacion_activa(self, obj):
-        return bool(getattr(settings, 'TRIAJE_N8N_ACTIVO', False))
+        return automatizacion_triaje_activa()
 
     def get_tiene_fotografias(self, obj):
         peticion = getattr(obj, 'peticion', None)

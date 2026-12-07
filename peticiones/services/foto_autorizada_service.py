@@ -133,3 +133,36 @@ def obtener_urls_autorizadas(ids_peticion: Iterable[int]) -> Dict[int, Set[str]]
             continue
         autorizadas.setdefault(id_peticion, set()).add(ruta_limpia)
     return autorizadas
+
+
+def obtener_urls_revocadas(ids_peticion: Iterable[int]) -> Dict[int, Set[str]]:
+    """
+    Obtiene en una única consulta las URLs cuya autorización fue revocada
+    explícitamente (`revocada_en` no nulo) para excluirlas del visor ciudadano.
+    """
+    ids_limpios: List[int] = []
+    for pid in ids_peticion or ():
+        if pid is None or isinstance(pid, bool):
+            continue
+        try:
+            pid_int = int(pid)
+        except (TypeError, ValueError):
+            continue
+        if pid_int > 0:
+            ids_limpios.append(pid_int)
+
+    if not ids_limpios:
+        return {}
+
+    filas = PeticionFotoAutorizada.objects.filter(
+        id_peticion_id__in=ids_limpios,
+        revocada_en__isnull=False,
+    ).values_list('id_peticion_id', 'ruta_archivo')
+
+    revocadas: Dict[int, Set[str]] = {}
+    for id_peticion, ruta_archivo in filas:
+        ruta_limpia = ruta_archivo.strip() if isinstance(ruta_archivo, str) else ''
+        if not ruta_limpia:
+            continue
+        revocadas.setdefault(id_peticion, set()).add(ruta_limpia)
+    return revocadas

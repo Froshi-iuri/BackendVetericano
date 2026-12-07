@@ -247,9 +247,10 @@ class DetectarDuplicadosCiudadanoRespuestaTestCase(SimpleTestCase):
             },
         )
 
-    @patch('peticiones.services.duplicados_ciudadano_service.obtener_urls_autorizadas', return_value={})
+    @patch('peticiones.services.duplicados_ciudadano_service.obtener_urls_revocadas', return_value={})
     @patch('peticiones.services.duplicados_ciudadano_service.detectar_duplicados_desde_solicitud')
-    def test_lista_blanca_exacta_y_ausencia_de_datos_sensibles(self, mock_detector, _mock_auth):
+    def test_lista_blanca_exacta_y_ausencia_de_datos_sensibles(self, mock_detector, _mock_rev):
+        url_orig = 'https://res.cloudinary.com/vet/image/upload/v1700000/perro_secreto.jpg'
         mock_detector.return_value = _respuesta_interna([_candidato_interno()])
         request = self.factory.post(self.url, self.payload, format='json')
         force_authenticate(request, user=self.peticionario)
@@ -270,8 +271,15 @@ class DetectarDuplicadosCiudadanoRespuestaTestCase(SimpleTestCase):
             set(candidato.keys()),
             {'coincidencia_texto', 'coincidencia_gps', 'cercania', 'similitud', 'foto', 'tiene_fotografia'},
         )
+        self.assertEqual(
+            candidato['foto'],
+            'https://res.cloudinary.com/vet/image/upload/'
+            'e_blur_faces/c_limit,w_1280,h_1280,q_auto,f_auto/v1700000/perro_secreto.jpg',
+        )
+        self.assertTrue(candidato['tiene_fotografia'])
 
         serializado = json.dumps(response.data)
+        self.assertNotIn(url_orig, serializado)
         for prohibido in (
             'id_peticion',
             'numero_radicado',
@@ -294,13 +302,12 @@ class DetectarDuplicadosCiudadanoRespuestaTestCase(SimpleTestCase):
             'Descripcion confidencial',
             'Juan Perez',
             'Dra. Ana',
-            'perro_secreto.jpg',
         ):
             self.assertNotIn(prohibido, serializado)
 
-    @patch('peticiones.services.duplicados_ciudadano_service.obtener_urls_autorizadas', return_value={})
+    @patch('peticiones.services.duplicados_ciudadano_service.obtener_urls_revocadas', return_value={})
     @patch('peticiones.services.duplicados_ciudadano_service.detectar_duplicados_desde_solicitud')
-    def test_recorte_a_5_candidatos_y_orden_conservado(self, mock_detector, _mock_auth):
+    def test_recorte_a_5_candidatos_y_orden_conservado(self, mock_detector, _mock_rev):
         candidatos = [
             _candidato_interno(id_peticion=1, distancia_metros=10.0, similitud_texto=0.90),
             _candidato_interno(id_peticion=2, distancia_metros=80.0, similitud_texto=0.70),
@@ -330,9 +337,9 @@ class DetectarDuplicadosCiudadanoRespuestaTestCase(SimpleTestCase):
             ],
         )
 
-    @patch('peticiones.services.duplicados_ciudadano_service.obtener_urls_autorizadas', return_value={})
+    @patch('peticiones.services.duplicados_ciudadano_service.obtener_urls_revocadas', return_value={})
     @patch('peticiones.services.duplicados_ciudadano_service.detectar_duplicados_desde_solicitud')
-    def test_fronteras_categorias(self, mock_detector, _mock_auth):
+    def test_fronteras_categorias(self, mock_detector, _mock_rev):
         candidatos = [
             _candidato_interno(coincidencia_gps=True, distancia_metros=50.0, coincidencia_texto=True, similitud_texto=0.60),
             _candidato_interno(coincidencia_gps=True, distancia_metros=50.01, coincidencia_texto=True, similitud_texto=0.59),
@@ -370,9 +377,9 @@ class DetectarDuplicadosCiudadanoFotoTestCase(SimpleTestCase):
         cache.clear()
 
     @override_settings(DUPLICADOS_CIUDADANO_FOTO_ACTIVA=False)
-    @patch('peticiones.services.duplicados_ciudadano_service.obtener_urls_autorizadas')
+    @patch('peticiones.services.duplicados_ciudadano_service.obtener_urls_revocadas')
     @patch('peticiones.services.duplicados_ciudadano_service.detectar_duplicados_desde_solicitud')
-    def test_flag_apagada_oculta_foto_y_pasa_incluir_evidencias_false(self, mock_detector, mock_auth):
+    def test_flag_apagada_oculta_foto_aunque_exista_autorizacion(self, mock_detector, mock_rev):
         url_orig = 'https://res.cloudinary.com/vet/image/upload/v1700/perro.jpg'
         mock_detector.return_value = _respuesta_interna([_candidato_interno(foto=url_orig, fotos=[url_orig])])
 
@@ -382,16 +389,16 @@ class DetectarDuplicadosCiudadanoFotoTestCase(SimpleTestCase):
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertFalse(mock_detector.call_args.kwargs['incluir_evidencias'])
-        mock_auth.assert_not_called()
+        mock_rev.assert_not_called()
         cand = response.data['posibles_duplicados'][0]
         self.assertIsNone(cand['foto'])
         self.assertFalse(cand['tiene_fotografia'])
         self.assertNotIn(url_orig, json.dumps(response.data))
 
     @override_settings(DUPLICADOS_CIUDADANO_FOTO_ACTIVA=True)
-    @patch('peticiones.services.duplicados_ciudadano_service.obtener_urls_autorizadas')
+    @patch('peticiones.services.duplicados_ciudadano_service.obtener_urls_revocadas', return_value={})
     @patch('peticiones.services.duplicados_ciudadano_service.detectar_duplicados_desde_solicitud')
-    def test_flag_encendida_genera_miniatura_y_descarta_urls_inseguras(self, mock_detector, mock_auth):
+    def test_flag_encendida_genera_miniatura_y_descarta_urls_inseguras(self, mock_detector, _mock_rev):
         url_valida = 'https://res.cloudinary.com/vet/image/upload/v1700/perro_valido.jpg'
         urls_invalidas = [
             'https://res.cloudinary.com/vet/video/upload/v1700/video.mp4',
@@ -406,8 +413,6 @@ class DetectarDuplicadosCiudadanoFotoTestCase(SimpleTestCase):
             'https://res.cloudinary.com/vet/image/upload/v1700/perro.jpg#frag',
             'https://user:pass@res.cloudinary.com/vet/image/upload/v1700/perro.jpg',
         ]
-        # Incluso si figuraran autorizadas en BD, las URLs inseguras o ya transformadas se descartan
-        mock_auth.return_value = {999: set(urls_invalidas) | {url_valida}}
         candidatos = [_candidato_interno(foto=u, fotos=[u]) for u in urls_invalidas]
         candidato_con_fallback = _candidato_interno(foto=urls_invalidas[0], fotos=[urls_invalidas[1], url_valida])
 
@@ -424,7 +429,7 @@ class DetectarDuplicadosCiudadanoFotoTestCase(SimpleTestCase):
                 self.assertIsNone(c['foto'])
                 self.assertFalse(c['tiene_fotografia'])
 
-        # Candidato con fallback válido autorizado en `fotos` -> miniatura derivada
+        # Candidato con fallback válido sin autorización individual -> miniatura derivada automática
         mock_detector.return_value = _respuesta_interna([candidato_con_fallback])
         request2 = self.factory.post(self.url, self.payload, format='json')
         force_authenticate(request2, user=self.peticionario)
@@ -433,7 +438,7 @@ class DetectarDuplicadosCiudadanoFotoTestCase(SimpleTestCase):
         ultimo = resp_valida.data['posibles_duplicados'][0]
         esperada = (
             'https://res.cloudinary.com/vet/image/upload/'
-            'c_limit,w_1280,h_1280,q_auto,f_auto/v1700/perro_valido.jpg'
+            'e_blur_faces/c_limit,w_1280,h_1280,q_auto,f_auto/v1700/perro_valido.jpg'
         )
         self.assertEqual(ultimo['foto'], esperada)
         self.assertTrue(ultimo['tiene_fotografia'])
@@ -442,10 +447,14 @@ class DetectarDuplicadosCiudadanoFotoTestCase(SimpleTestCase):
         self.assertNotIn('id_peticion', serializado)
         self.assertNotIn('999', serializado)
 
-    @patch('peticiones.services.duplicados_ciudadano_service.obtener_urls_autorizadas', return_value={})
+    @patch('peticiones.services.duplicados_ciudadano_service.obtener_urls_revocadas', return_value={})
     @patch('peticiones.services.duplicados_ciudadano_service.detectar_duplicados_desde_solicitud')
-    def test_no_autorizada_retorna_foto_none_y_tiene_fotografia_false(self, mock_detector, mock_auth):
-        url_orig = 'https://res.cloudinary.com/vet/image/upload/v1700/perro_no_aut.jpg'
+    def test_sin_autorizacion_individual_retorna_miniatura_automaticamente(self, mock_detector, mock_rev):
+        url_orig = 'https://res.cloudinary.com/vet/image/upload/v1700/perro_sin_consent_ind.jpg'
+        esperada = (
+            'https://res.cloudinary.com/vet/image/upload/'
+            'e_blur_faces/c_limit,w_1280,h_1280,q_auto,f_auto/v1700/perro_sin_consent_ind.jpg'
+        )
         mock_detector.return_value = _respuesta_interna([_candidato_interno(foto=url_orig, fotos=[url_orig])])
 
         request = self.factory.post(self.url, self.payload, format='json')
@@ -453,36 +462,47 @@ class DetectarDuplicadosCiudadanoFotoTestCase(SimpleTestCase):
         response = self.view(request)
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
-        mock_auth.assert_called_once_with([999])
+        mock_rev.assert_called_once_with([999])
         cand = response.data['posibles_duplicados'][0]
-        self.assertIsNone(cand['foto'])
-        self.assertFalse(cand['tiene_fotografia'])
+        self.assertEqual(cand['foto'], esperada)
+        self.assertTrue(cand['tiene_fotografia'])
         self.assertNotIn(url_orig, json.dumps(response.data))
 
-    @patch('peticiones.services.duplicados_ciudadano_service.obtener_urls_autorizadas')
+    @patch('peticiones.services.duplicados_ciudadano_service.obtener_urls_revocadas')
     @patch('peticiones.services.duplicados_ciudadano_service.detectar_duplicados_desde_solicitud')
-    def test_autorizada_para_otra_url_o_otra_peticion_retorna_none(self, mock_detector, mock_auth):
+    def test_revocada_en_peticion_oculta_foto_y_revocacion_de_otra_no_bloquea(self, mock_detector, mock_rev):
         url_candidato = 'https://res.cloudinary.com/vet/image/upload/v1700/perro_candidato.jpg'
         url_otra = 'https://res.cloudinary.com/vet/image/upload/v1700/perro_otra_url.jpg'
-        mock_auth.return_value = {
-            999: {url_otra},
-            888: {url_candidato},
-        }
+        esperada = (
+            'https://res.cloudinary.com/vet/image/upload/'
+            'e_blur_faces/c_limit,w_1280,h_1280,q_auto,f_auto/v1700/perro_candidato.jpg'
+        )
         mock_detector.return_value = _respuesta_interna([_candidato_interno(id_peticion=999, foto=url_candidato, fotos=[url_candidato])])
 
+        # Revocada explícitamente en la misma petición 999 -> None
+        mock_rev.return_value = {999: {url_candidato}}
         request = self.factory.post(self.url, self.payload, format='json')
         force_authenticate(request, user=self.peticionario)
         response = self.view(request)
-
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         cand = response.data['posibles_duplicados'][0]
         self.assertIsNone(cand['foto'])
         self.assertFalse(cand['tiene_fotografia'])
         self.assertNotIn(url_candidato, json.dumps(response.data))
 
-    @patch('peticiones.services.duplicados_ciudadano_service.obtener_urls_autorizadas', side_effect=RuntimeError('DB caída'))
+        # Revocada solo en otra URL o en otra petición -> no bloquea la foto de 999
+        mock_rev.return_value = {999: {url_otra}, 888: {url_candidato}}
+        request2 = self.factory.post(self.url, self.payload, format='json')
+        force_authenticate(request2, user=self.peticionario)
+        response2 = self.view(request2)
+        self.assertEqual(response2.status_code, status.HTTP_200_OK)
+        cand2 = response2.data['posibles_duplicados'][0]
+        self.assertEqual(cand2['foto'], esperada)
+        self.assertTrue(cand2['tiene_fotografia'])
+
+    @patch('peticiones.services.duplicados_ciudadano_service.obtener_urls_revocadas', side_effect=RuntimeError('DB caída'))
     @patch('peticiones.services.duplicados_ciudadano_service.detectar_duplicados_desde_solicitud')
-    def test_fallo_consulta_autorizaciones_retorna_none_sin_excepcion(self, mock_detector, _mock_auth):
+    def test_fallo_consulta_revocaciones_retorna_none_sin_excepcion(self, mock_detector, _mock_rev):
         url_orig = 'https://res.cloudinary.com/vet/image/upload/v1700/perro_error.jpg'
         mock_detector.return_value = _respuesta_interna([_candidato_interno(foto=url_orig, fotos=[url_orig])])
 
@@ -497,17 +517,17 @@ class DetectarDuplicadosCiudadanoFotoTestCase(SimpleTestCase):
         self.assertFalse(cand['tiene_fotografia'])
         self.assertNotIn(url_orig, json.dumps(response.data))
 
-    @patch('peticiones.services.duplicados_ciudadano_service.obtener_urls_autorizadas')
+    @patch('peticiones.services.duplicados_ciudadano_service.obtener_urls_revocadas')
     @patch('peticiones.services.duplicados_ciudadano_service.detectar_duplicados_desde_solicitud')
-    def test_candidatos_con_foto_primero_conservando_orden_estable(self, mock_detector, mock_auth):
-        url_no_aut_1 = 'https://res.cloudinary.com/vet/image/upload/v1700/sin_aut_1.jpg'
-        url_aut_3 = 'https://res.cloudinary.com/vet/image/upload/v1700/con_aut_3.jpg'
-        url_no_aut_4 = 'https://res.cloudinary.com/vet/image/upload/v1700/sin_aut_4.jpg'
+    def test_candidatos_con_foto_primero_conservando_orden_estable(self, mock_detector, mock_rev):
+        url_rev_1 = 'https://res.cloudinary.com/vet/image/upload/v1700/rev_1.jpg'
+        url_auto_3 = 'https://res.cloudinary.com/vet/image/upload/v1700/auto_3.jpg'
+        url_video_4 = 'https://res.cloudinary.com/vet/video/upload/v1700/vid_4.mp4'
         esperada_3 = (
             'https://res.cloudinary.com/vet/image/upload/'
-            'c_limit,w_1280,h_1280,q_auto,f_auto/v1700/con_aut_3.jpg'
+            'e_blur_faces/c_limit,w_1280,h_1280,q_auto,f_auto/v1700/auto_3.jpg'
         )
-        mock_auth.return_value = {103: {url_aut_3}}
+        mock_rev.return_value = {101: {url_rev_1}}
 
         candidatos = [
             _candidato_interno(
@@ -516,8 +536,8 @@ class DetectarDuplicadosCiudadanoFotoTestCase(SimpleTestCase):
                 distancia_metros=10.0,
                 coincidencia_texto=True,
                 similitud_texto=0.90,
-                foto=url_no_aut_1,
-                fotos=[url_no_aut_1],
+                foto=url_rev_1,
+                fotos=[url_rev_1],
             ),
             _candidato_interno(
                 id_peticion=102,
@@ -534,8 +554,8 @@ class DetectarDuplicadosCiudadanoFotoTestCase(SimpleTestCase):
                 distancia_metros=80.0,
                 coincidencia_texto=True,
                 similitud_texto=0.40,
-                foto=url_aut_3,
-                fotos=[url_aut_3],
+                foto=url_auto_3,
+                fotos=[url_auto_3],
             ),
             _candidato_interno(
                 id_peticion=104,
@@ -543,8 +563,8 @@ class DetectarDuplicadosCiudadanoFotoTestCase(SimpleTestCase):
                 distancia_metros=None,
                 coincidencia_texto=True,
                 similitud_texto=0.45,
-                foto=url_no_aut_4,
-                fotos=[url_no_aut_4],
+                foto=url_video_4,
+                fotos=[url_video_4],
             ),
         ]
         mock_detector.return_value = _respuesta_interna(candidatos)
@@ -555,7 +575,7 @@ class DetectarDuplicadosCiudadanoFotoTestCase(SimpleTestCase):
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response.data['total_candidatos'], 4)
-        mock_auth.assert_called_once_with([101, 102, 103, 104])
+        mock_rev.assert_called_once_with([101, 102, 103, 104])
 
         res = response.data['posibles_duplicados']
         self.assertEqual(
@@ -628,9 +648,9 @@ class DetectarDuplicadosCiudadanoThrottleSinEscriturasYCompatTestCase(SimpleTest
     @patch('django.db.models.query.QuerySet.bulk_create')
     @patch('django.db.models.query.QuerySet.create')
     @patch('django.db.models.base.Model.save')
-    @patch('peticiones.services.duplicados_ciudadano_service.obtener_urls_autorizadas', return_value={})
+    @patch('peticiones.services.duplicados_ciudadano_service.obtener_urls_revocadas', return_value={})
     @patch('peticiones.services.duplicados_ciudadano_service.detectar_duplicados_desde_solicitud')
-    def test_no_realiza_escrituras_en_bd(self, mock_detector, _mock_auth, mock_save, mock_create, mock_bulk_create):
+    def test_no_realiza_escrituras_en_bd(self, mock_detector, _mock_rev, mock_save, mock_create, mock_bulk_create):
         mock_detector.return_value = _respuesta_interna([_candidato_interno()])
         req = self.factory.post(self.url, self.payload, format='json')
         force_authenticate(req, user=self.peticionario)

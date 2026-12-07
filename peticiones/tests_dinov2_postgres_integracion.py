@@ -60,7 +60,7 @@ URL_REVOCADA = 'https://res.cloudinary.com/vet-test/image/upload/v1700000105/mis
 
 MINIATURA_MISMO_1 = (
     'https://res.cloudinary.com/vet-test/image/upload/'
-    'e_blur_faces/c_fill,g_auto,w_480,h_360,q_auto,f_auto/v1700000101/mismo_animal_1.png'
+    'e_blur_faces/c_limit,w_1280,h_1280,q_auto,f_auto/v1700000101/mismo_animal_1.png'
 )
 
 LAT_BASE = 2.4448000
@@ -433,10 +433,10 @@ class PostgresDinov2IntegracionTests(VetericanoTransactionTestCase):
         DUPLICADOS_RADIO_GPS_METROS=200.0,
         DUPLICADOS_CIUDADANO_FOTO_ACTIVA=True,
     )
-    def test_02_fotos_no_autorizadas_o_revocadas_nunca_se_exponen_a_otro_peticionario(self):
-        self._crear_peticion(
+    def test_02_sin_autorizacion_individual_muestra_foto_y_revocadas_nunca_se_exponen(self):
+        pet_sin_aut = self._crear_peticion(
             radicado='RAD-DINO-NOAUT',
-            descripcion='Caso previo con fotografía confidencial no autorizada',
+            descripcion='Caso previo con fotografía sin fila de autorización individual',
             latitud=LAT_BASE,
             longitud=LON_BASE,
             foto=URL_NO_AUTORIZADA,
@@ -456,6 +456,10 @@ class PostgresDinov2IntegracionTests(VetericanoTransactionTestCase):
             autorizado_por=self.peticionario_a,
             version_texto='v1',
             revocada_en=timezone.now(),
+        )
+        miniatura_sin_aut = (
+            'https://res.cloudinary.com/vet-test/image/upload/'
+            'e_blur_faces/c_limit,w_1280,h_1280,q_auto,f_auto/v1700000104/mismo_no_autorizada.png'
         )
 
         client_b = self._cliente_jwt(self.peticionario_b)
@@ -480,15 +484,22 @@ class PostgresDinov2IntegracionTests(VetericanoTransactionTestCase):
         cuerpo = resp.content.decode('utf-8')
         self.assertNotIn(URL_NO_AUTORIZADA, cuerpo)
         self.assertNotIn(URL_REVOCADA, cuerpo)
-        self.assertNotIn('mismo_no_autorizada.png', cuerpo)
         self.assertNotIn('mismo_revocada.png', cuerpo)
+        self.assertNotIn(pet_sin_aut.numero_radicado, cuerpo)
+        self.assertNotIn(pet_rev.numero_radicado, cuerpo)
 
-        for cand in resp.data['posibles_duplicados']:
-            self.assertGreaterEqual(cand['porcentaje_similitud_visual'], 45.0)
-            self.assertIn(cand['similitud_visual'], ('media', 'alta'))
-            self.assertEqual(cand['cercania'], 'muy_cerca')
-            self.assertIsNone(cand['foto'])
-            self.assertFalse(cand['tiene_fotografia'])
+        c_con_foto, c_revocada = resp.data['posibles_duplicados']
+        self.assertGreaterEqual(c_con_foto['porcentaje_similitud_visual'], 45.0)
+        self.assertIn(c_con_foto['similitud_visual'], ('media', 'alta'))
+        self.assertEqual(c_con_foto['cercania'], 'muy_cerca')
+        self.assertEqual(c_con_foto['foto'], miniatura_sin_aut)
+        self.assertTrue(c_con_foto['tiene_fotografia'])
+
+        self.assertGreaterEqual(c_revocada['porcentaje_similitud_visual'], 45.0)
+        self.assertIn(c_revocada['similitud_visual'], ('media', 'alta'))
+        self.assertEqual(c_revocada['cercania'], 'muy_cerca')
+        self.assertIsNone(c_revocada['foto'])
+        self.assertFalse(c_revocada['tiene_fotografia'])
 
     @override_settings(
         DUPLICADOS_IA_DINOV2_ACTIVA=True,
@@ -803,10 +814,10 @@ class PostgresDinov2IntegracionTests(VetericanoTransactionTestCase):
         c0, c1 = resp_ciudadano.data['posibles_duplicados']
         self.assertEqual(c0['cercania'], 'muy_cerca')
         self.assertTrue(c0['tiene_fotografia'])
-        self.assertIsNotNone(c0['foto'])
+        self.assertIn('e_blur_faces/c_limit,w_1280,h_1280', c0['foto'])
         self.assertEqual(c1['cercania'], 'cerca')
-        self.assertFalse(c1['tiene_fotografia'])
-        self.assertIsNone(c1['foto'])
+        self.assertTrue(c1['tiene_fotografia'])
+        self.assertIn('e_blur_faces/c_limit,w_1280,h_1280', c1['foto'])
 
         # 2) Flujo Administrador/Jurídico: alerta, "Calcular con DINOv2" y resolución conservando historial
         rol_juridico = Rol.objects.filter(pk=2).first() or Rol.objects.create(id_rol=2, nombre='Jurídico')

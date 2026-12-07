@@ -234,9 +234,23 @@ class PostgresDetectarDuplicadosCiudadanoTests(VetericanoTransactionTestCase):
             },
         )
 
+        for clave_privada in (
+            'id_peticion',
+            'numero_radicado',
+            'descripcion',
+            'direccion',
+            'latitud',
+            'longitud',
+            'distancia_metros',
+            'ubicacion',
+            'responsable',
+            'usuario',
+            'asignacion',
+        ):
+            self.assertNotIn(clave_privada, cand)
+            self.assertNotIn(clave_privada, cuerpo_json)
+
         self.assertNotIn(pet_a.numero_radicado, cuerpo_json)
-        self.assertNotIn('id_peticion', cuerpo_json)
-        self.assertNotIn(str(pet_a.id_peticion), cuerpo_json)
         self.assertNotIn('collarin_azulado', cuerpo_json)
         self.assertNotIn('microchip_xzq991', cuerpo_json)
         self.assertNotIn('Calle Secreta 45', cuerpo_json)
@@ -577,7 +591,7 @@ class PostgresDetectarDuplicadosCiudadanoTests(VetericanoTransactionTestCase):
         url_foto = 'https://res.cloudinary.com/vet-test/image/upload/v1700000000/animal_test.jpg'
         url_miniatura_esperada = (
             'https://res.cloudinary.com/vet-test/image/upload/'
-            'c_limit,w_1280,h_1280,q_auto,f_auto/v1700000000/animal_test.jpg'
+            'e_blur_faces/c_limit,w_1280,h_1280,q_auto,f_auto/v1700000000/animal_test.jpg'
         )
         url_video = 'https://res.cloudinary.com/vet-test/video/upload/v1700000000/clip.mp4'
 
@@ -663,7 +677,7 @@ class PostgresDetectarDuplicadosCiudadanoTests(VetericanoTransactionTestCase):
         url_video = 'https://res.cloudinary.com/vet-test/video/upload/v1700000000/clip.mp4'
         url_miniatura_esperada = (
             'https://res.cloudinary.com/vet-test/image/upload/'
-            'c_limit,w_1280,h_1280,q_auto,f_auto/v1700000000/animal_a.jpg'
+            'e_blur_faces/c_limit,w_1280,h_1280,q_auto,f_auto/v1700000000/animal_a.jpg'
         )
         ciudadano_b = self._crear_usuario(
             self.rol_ciudadano,
@@ -739,58 +753,59 @@ class PostgresDetectarDuplicadosCiudadanoTests(VetericanoTransactionTestCase):
         self.assertNotIn(url_img_a, cuerpo_b)
         self.assertNotIn(radicado_a, cuerpo_b)
         self.assertNotIn('id_peticion', cuerpo_b)
-        self.assertNotIn(str(pet_id), cuerpo_b)
+        self.assertEqual(set(cand), {
+            'coincidencia_texto', 'coincidencia_gps', 'cercania', 'similitud', 'foto', 'tiene_fotografia',
+        })
 
         conteos_despues = {m.__name__: m.objects.count() for m in modelos_monitoreados}
         self.assertEqual(conteos_despues, conteos_antes)
 
-        # Caso adicional: petición SIN autorización creada antes (más relevante)
-        # y petición CON autorización creada después -> el candidato con foto va primero.
-        url_img_sin_aut = 'https://res.cloudinary.com/vet-test/image/upload/v1700000000/orden_sin_aut.jpg'
-        url_img_con_aut = 'https://res.cloudinary.com/vet-test/image/upload/v1700000000/orden_con_aut.jpg'
+        # Caso adicional: petición SIN fotografía (solo video) creada antes (más relevante)
+        # y petición CON fotografía sin autorización individual creada después -> el candidato con foto va primero.
+        url_vid_sin_foto = 'https://res.cloudinary.com/vet-test/video/upload/v1700000000/orden_solo_video.mp4'
+        url_img_auto = 'https://res.cloudinary.com/vet-test/image/upload/v1700000000/orden_auto.jpg'
         url_miniatura_orden = (
             'https://res.cloudinary.com/vet-test/image/upload/'
-            'c_limit,w_1280,h_1280,q_auto,f_auto/v1700000000/orden_con_aut.jpg'
+            'e_blur_faces/c_limit,w_1280,h_1280,q_auto,f_auto/v1700000000/orden_auto.jpg'
         )
         desc_consulta_orden = (
             'Felino atrapado en alcantarilla profunda del barrio universitario caso_orden_sin_foto'
         )
 
-        resp_sin_aut = client_a.post(
+        resp_sin_foto = client_a.post(
             URL_INICIAR,
             {
                 'id_tipo': self.tipo.id_tipo,
                 'descripcion': desc_consulta_orden,
                 'latitud': LAT_LEJOS_5KM,
                 'longitud': LON_LEJOS_5KM,
-                'foto': url_img_sin_aut,
-                'fotos': [url_img_sin_aut],
+                'foto': url_vid_sin_foto,
+                'fotos': [url_vid_sin_foto],
             },
             format='json',
         )
-        self.assertEqual(resp_sin_aut.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(resp_sin_foto.status_code, status.HTTP_201_CREATED)
         self.assertEqual(
-            PeticionFotoAutorizada.objects.filter(id_peticion_id=resp_sin_aut.data['id_peticion']).count(),
+            PeticionFotoAutorizada.objects.filter(id_peticion_id=resp_sin_foto.data['id_peticion']).count(),
             0,
         )
 
-        resp_con_aut = client_a.post(
+        resp_con_foto_auto = client_a.post(
             URL_INICIAR,
             {
                 'id_tipo': self.tipo.id_tipo,
                 'descripcion': 'Felino atrapado en alcantarilla profunda del barrio universitario con herida leve',
                 'latitud': round(LAT_LEJOS_5KM + 0.0008, 6),
                 'longitud': LON_LEJOS_5KM,
-                'foto': url_img_con_aut,
-                'fotos': [url_img_con_aut],
-                'fotos_autorizadas_duplicados': [url_img_con_aut],
+                'foto': url_img_auto,
+                'fotos': [url_img_auto],
             },
             format='json',
         )
-        self.assertEqual(resp_con_aut.status_code, status.HTTP_201_CREATED, resp_con_aut.data)
+        self.assertEqual(resp_con_foto_auto.status_code, status.HTTP_201_CREATED, resp_con_foto_auto.data)
         self.assertEqual(
-            PeticionFotoAutorizada.objects.filter(id_peticion_id=resp_con_aut.data['id_peticion']).count(),
-            1,
+            PeticionFotoAutorizada.objects.filter(id_peticion_id=resp_con_foto_auto.data['id_peticion']).count(),
+            0,
         )
 
         resp_orden = client_b.post(
@@ -815,11 +830,15 @@ class PostgresDetectarDuplicadosCiudadanoTests(VetericanoTransactionTestCase):
         self.assertEqual(segundo['cercania'], 'muy_cerca')
 
         cuerpo_orden = resp_orden.content.decode('utf-8')
-        self.assertNotIn(url_img_sin_aut, cuerpo_orden)
-        self.assertNotIn(url_img_con_aut, cuerpo_orden)
+        self.assertNotIn(url_vid_sin_foto, cuerpo_orden)
+        self.assertNotIn(url_img_auto, cuerpo_orden)
 
-    def test_15_iniciar_sin_campo_y_con_null_regresion_claves_y_cero_autorizaciones(self):
+    def test_15_iniciar_sin_campo_y_con_null_regresion_claves_y_muestra_foto_automatica(self):
         url_img_a = 'https://res.cloudinary.com/vet-test/image/upload/v1700000000/animal_a.jpg'
+        url_miniatura_esperada = (
+            'https://res.cloudinary.com/vet-test/image/upload/'
+            'e_blur_faces/c_limit,w_1280,h_1280,q_auto,f_auto/v1700000000/animal_a.jpg'
+        )
         ciudadano_b = self._crear_usuario(
             self.rol_ciudadano,
             'Ciudadano Tres',
@@ -859,8 +878,9 @@ class PostgresDetectarDuplicadosCiudadanoTests(VetericanoTransactionTestCase):
         )
         self.assertEqual(resp_b.status_code, status.HTTP_200_OK)
         self.assertEqual(resp_b.data['total_candidatos'], 1)
-        self.assertIsNone(resp_b.data['posibles_duplicados'][0]['foto'])
-        self.assertFalse(resp_b.data['posibles_duplicados'][0]['tiene_fotografia'])
+        self.assertEqual(resp_b.data['posibles_duplicados'][0]['foto'], url_miniatura_esperada)
+        self.assertTrue(resp_b.data['posibles_duplicados'][0]['tiene_fotografia'])
+        self.assertNotIn(url_img_a, resp_b.content.decode('utf-8'))
 
         # Cliente enviando `fotos_autorizadas_duplicados: null`
         resp_null = client_a.post(
@@ -936,8 +956,12 @@ class PostgresDetectarDuplicadosCiudadanoTests(VetericanoTransactionTestCase):
             0,
         )
 
-    def test_18_peticion_historica_orm_y_autorizacion_revocada_retornan_foto_none(self):
+    def test_18_peticion_historica_orm_muestra_foto_y_revocacion_la_oculta(self):
         url_img_a = 'https://res.cloudinary.com/vet-test/image/upload/v1700000000/animal_hist.jpg'
+        miniatura_esperada = (
+            'https://res.cloudinary.com/vet-test/image/upload/'
+            'e_blur_faces/c_limit,w_1280,h_1280,q_auto,f_auto/v1700000000/animal_hist.jpg'
+        )
         pet_hist = self._crear_peticion(
             radicado='RAD-HIST-001',
             descripcion='Perro herido atropellado frente al parque principal caso historico',
@@ -949,6 +973,7 @@ class PostgresDetectarDuplicadosCiudadanoTests(VetericanoTransactionTestCase):
             self._crear_usuario(self.rol_ciudadano, 'Ciudadano Hist', 'ciud.hist@local.test')
         )
 
+        # Sin fila en PeticionFotoAutorizada -> ahora se comparte automáticamente la miniatura difuminada
         resp_sin_fila = client_b.post(
             URL_CIUDADANO,
             {
@@ -960,10 +985,11 @@ class PostgresDetectarDuplicadosCiudadanoTests(VetericanoTransactionTestCase):
         )
         self.assertEqual(resp_sin_fila.status_code, status.HTTP_200_OK)
         cand1 = resp_sin_fila.data['posibles_duplicados'][0]
-        self.assertIsNone(cand1['foto'])
-        self.assertFalse(cand1['tiene_fotografia'])
+        self.assertEqual(cand1['foto'], miniatura_esperada)
+        self.assertTrue(cand1['tiene_fotografia'])
+        self.assertNotIn(url_img_a, resp_sin_fila.content.decode('utf-8'))
 
-        # Ahora con fila revocada -> también foto None
+        # Con fila revocada -> sigue retornando foto None por seguridad
         PeticionFotoAutorizada.objects.create(
             id_peticion=pet_hist,
             ruta_archivo=url_img_a,
@@ -985,12 +1011,12 @@ class PostgresDetectarDuplicadosCiudadanoTests(VetericanoTransactionTestCase):
         self.assertIsNone(cand2['foto'])
         self.assertFalse(cand2['tiene_fotografia'])
 
-    def test_19_autorizacion_por_url_especifica_solo_muestra_la_autorizada(self):
-        url_no_aut = 'https://res.cloudinary.com/vet-test/image/upload/v1700000000/no_autorizada.jpg'
-        url_si_aut = 'https://res.cloudinary.com/vet-test/image/upload/v1700000000/si_autorizada.jpg'
-        miniatura_si = (
+    def test_19_revocacion_por_url_especifica_omite_revocada_y_usa_siguiente_valida(self):
+        url_revocada = 'https://res.cloudinary.com/vet-test/image/upload/v1700000000/revocada_1.jpg'
+        url_valida = 'https://res.cloudinary.com/vet-test/image/upload/v1700000000/disponible_2.jpg'
+        miniatura_valida = (
             'https://res.cloudinary.com/vet-test/image/upload/'
-            'c_limit,w_1280,h_1280,q_auto,f_auto/v1700000000/si_autorizada.jpg'
+            'e_blur_faces/c_limit,w_1280,h_1280,q_auto,f_auto/v1700000000/disponible_2.jpg'
         )
 
         pet = self._crear_peticion(
@@ -998,23 +1024,24 @@ class PostgresDetectarDuplicadosCiudadanoTests(VetericanoTransactionTestCase):
             descripcion='Perro herido atropellado frente al parque principal multiples evidencias',
             latitud=LAT_BASE,
             longitud=LON_BASE,
-            foto=url_no_aut,
+            foto=url_revocada,
         )
         EvidenciaPeticiones.objects.create(
             id_peticion=pet,
-            ruta_archivo=url_no_aut,
+            ruta_archivo=url_revocada,
             descripcion='Evidencia #1',
         )
         EvidenciaPeticiones.objects.create(
             id_peticion=pet,
-            ruta_archivo=url_si_aut,
+            ruta_archivo=url_valida,
             descripcion='Evidencia #2',
         )
         PeticionFotoAutorizada.objects.create(
             id_peticion=pet,
-            ruta_archivo=url_si_aut,
+            ruta_archivo=url_revocada,
             autorizado_por=self.ciudadano,
             version_texto='v1',
+            revocada_en=timezone.now(),
         )
 
         client_b = self._cliente_jwt(
@@ -1032,13 +1059,13 @@ class PostgresDetectarDuplicadosCiudadanoTests(VetericanoTransactionTestCase):
         self.assertEqual(resp.status_code, status.HTTP_200_OK)
         self.assertEqual(resp.data['total_candidatos'], 1)
         cand = resp.data['posibles_duplicados'][0]
-        self.assertEqual(cand['foto'], miniatura_si)
+        self.assertEqual(cand['foto'], miniatura_valida)
         self.assertTrue(cand['tiene_fotografia'])
 
         cuerpo = resp.content.decode('utf-8')
-        self.assertNotIn(url_no_aut, cuerpo)
-        self.assertNotIn('no_autorizada.jpg', cuerpo)
-        self.assertNotIn(url_si_aut, cuerpo)
+        self.assertNotIn(url_revocada, cuerpo)
+        self.assertNotIn('revocada_1.jpg', cuerpo)
+        self.assertNotIn(url_valida, cuerpo)
 
     def test_20_fallo_al_guardar_autorizacion_no_aborta_peticion(self):
         url_img_a = 'https://res.cloudinary.com/vet-test/image/upload/v1700000000/animal_fail_safe.jpg'

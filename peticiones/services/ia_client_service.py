@@ -136,10 +136,10 @@ def solicitar_embedding_dinov2(
         logger.warning(
             'Error de conexión llamando a VetericanoIA tras %.1f ms: %s',
             (time.perf_counter() - inicio_ms) * 1000.0,
-            exc,
+            type(exc).__name__,
         )
         raise ModelDinov2NoDisponibleError(
-            f'No fue posible conectar con VetericanoIA: {exc}'
+            'No fue posible conectar con VetericanoIA.'
         ) from exc
 
     try:

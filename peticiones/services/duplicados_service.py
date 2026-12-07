@@ -535,7 +535,7 @@ def _comparar_con_dhash(
             cache=cache_hashes,
         )
     except Exception as exc:
-        logger.warning("Comparación visual omitida por error procesando fotos de origen: %s", exc)
+        logger.warning("Comparación visual omitida por error procesando fotos de origen: %s", type(exc).__name__)
         hashes_origen = []
 
     if not hashes_origen:
@@ -575,7 +575,7 @@ def _comparar_con_dhash(
             logger.warning(
                 "Fallo controlado comparando fotografías para petición %s: %s",
                 getattr(pet, 'id_peticion', '?'),
-                exc,
+                type(exc).__name__,
             )
     return True
 
@@ -626,11 +626,11 @@ def _ejecutar_comparacion_visual(
                 cache=cache_embeddings,
             )
         except dinov2_service.ModelDinov2NoDisponibleError as exc:
-            logger.warning("DINOv2 no disponible procesando fotos de origen; usando respaldo dHash=%s: %s", dinov2_fallback_dhash, exc)
+            logger.warning("DINOv2 no disponible para fotos de origen (%s).", type(exc).__name__)
             embeddings_origen = []
             dinov2_fallo = True
         except Exception as exc:
-            logger.warning("Fallo inesperado en DINOv2 para fotos de origen; usando respaldo dHash=%s: %s", dinov2_fallback_dhash, exc)
+            logger.warning("Fallo inesperado en DINOv2 para fotos de origen (%s).", type(exc).__name__)
             embeddings_origen = []
             dinov2_fallo = True
         else:
@@ -663,7 +663,7 @@ def _ejecutar_comparacion_visual(
                     logger.warning(
                         "Fallo de modelo DINOv2 comparando candidato %s; activando respaldo: %s",
                         getattr(pet, 'id_peticion', '?'),
-                        exc,
+                        type(exc).__name__,
                     )
                     dinov2_fallo = True
                     break
@@ -671,7 +671,7 @@ def _ejecutar_comparacion_visual(
                     logger.warning(
                         "Error controlado procesando embeddings DINOv2 de candidato %s: %s",
                         getattr(pet, 'id_peticion', '?'),
-                        exc,
+                        type(exc).__name__,
                     )
                     continue
 
@@ -713,7 +713,7 @@ def _ejecutar_comparacion_visual(
                 item['porcentaje_similitud_visual'] = None
                 item['similitud_visual_coseno'] = None
         if not dinov2_fallback_dhash:
-            return False, None
+            return False, 'dinov2_no_disponible'
 
         dhash_ok = _comparar_con_dhash(
             preseleccionados,
@@ -722,7 +722,7 @@ def _ejecutar_comparacion_visual(
             max_candidatos_img=max_candidatos_img,
             umbral_hamming_val=umbral_hamming_val,
         )
-        return dhash_ok, ('dhash_fallback' if dhash_ok else None)
+        return dhash_ok, 'dhash_fallback'
 
     dhash_ok = _comparar_con_dhash(
         preseleccionados,

@@ -20,7 +20,7 @@ from peticiones.services.dinov2_service import (
     es_dinov2_activo,
 )
 from peticiones.services.duplicados_service import detectar_duplicados_desde_solicitud
-from peticiones.services.foto_autorizada_service import obtener_urls_autorizadas
+from peticiones.services.foto_autorizada_service import obtener_urls_revocadas
 from peticiones.services.imagen_hash_service import (
     obtener_config_imagen_hash,
     validar_url_cloudinary_segura,
@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 MAX_CANDIDATOS_CIUDADANO = 5
 UMBRAL_CERCANIA_MUY_CERCA_METROS = 50.0
 UMBRAL_SIMILITUD_ALTA = 0.60
-TRANSFORMACION_MINIATURA_CIUDADANO = 'c_limit,w_1280,h_1280,q_auto,f_auto'
+TRANSFORMACION_MINIATURA_CIUDADANO = 'e_blur_faces/c_limit,w_1280,h_1280,q_auto,f_auto'
 MENSAJE_CON_DUPLICADOS = 'Se encontraron reportes similares.'
 MENSAJE_SIN_DUPLICADOS = 'No se encontraron reportes similares.'
 
@@ -103,13 +103,12 @@ def _construir_miniatura_ciudadano(
     """
     Valida una URL Cloudinary mediante `url_imagen_cloudinary_apta` y construye
     únicamente una miniatura derivada con `TRANSFORMACION_MINIATURA_CIUDADANO`
-    (`e_blur_faces/c_fill,g_auto,w_480,h_360,q_auto,f_auto`).
+    con proporciones conservadas y hasta 1280 píxeles para el visor móvil.
 
     Nota de seguridad: el encadenado `e_blur_faces/...` difumina rostros humanos
-    detectados como defensa adicional en profundidad, pero NO garantiza por sí
-    solo que el contenido de la fotografía sea apto; la garantía de aptitud
-    descansa en la autorización expresa del ciudadano (que certifica que solo
-    aparece el animal) junto con las validaciones técnicas de URL.
+    detectados como defensa adicional en profundidad mientras se integra el
+    consentimiento general en términos y condiciones, junto con las validaciones
+    técnicas de URL y lista blanca de salida.
     """
     url_apta = url_imagen_cloudinary_apta(url, dominios_permitidos=dominios_permitidos)
     if not url_apta:
@@ -126,15 +125,14 @@ def _extraer_miniatura_candidato(
     candidato: Mapping[str, Any],
     *,
     dominios_permitidos: Sequence[str],
-    urls_autorizadas: Optional[AbstractSet[str]] = None,
+    urls_revocadas: Optional[AbstractSet[str]] = None,
 ) -> Optional[str]:
     """
-    Obtiene la primera miniatura válida entre `foto` y `fotos` del candidato
-    que cuente con autorización expresa vigente para esa petición.
+    Obtiene automáticamente la primera miniatura válida entre `foto` y `fotos`
+    del candidato sin exigir autorización individual previa, excluyendo
+    únicamente URLs inseguras o revocadas explícitamente.
     """
-    if not urls_autorizadas:
-        return None
-
+    revocadas = urls_revocadas or ()
     urls_candidatas: List[Any] = [candidato.get('foto')]
     fotos = candidato.get('fotos')
     if isinstance(fotos, (list, tuple)):
@@ -144,7 +142,7 @@ def _extraer_miniatura_candidato(
         if not isinstance(url, str):
             continue
         url_limpia = url.strip()
-        if not url_limpia or url_limpia not in urls_autorizadas:
+        if not url_limpia or url_limpia in revocadas:
             continue
         miniatura = _construir_miniatura_ciudadano(
             url_limpia,
@@ -212,7 +210,7 @@ def _mapear_candidato_ciudadano(
     *,
     foto_activa: bool,
     dominios_permitidos: Sequence[str],
-    urls_autorizadas: Optional[AbstractSet[str]] = None,
+    urls_revocadas: Optional[AbstractSet[str]] = None,
     incluir_visual_dinov2: bool = False,
 ) -> Dict[str, Any]:
     coincidencia_texto = bool(candidato.get('coincidencia_texto', False))
@@ -221,7 +219,7 @@ def _mapear_candidato_ciudadano(
         _extraer_miniatura_candidato(
             candidato,
             dominios_permitidos=dominios_permitidos,
-            urls_autorizadas=urls_autorizadas,
+            urls_revocadas=urls_revocadas,
         )
         if foto_activa
         else None
@@ -328,8 +326,9 @@ def detectar_duplicados_ciudadano(
     ][:MAX_CANDIDATOS_CIUDADANO]
 
     dominios_permitidos: Sequence[str] = ()
-    urls_autorizadas_por_peticion: Dict[int, Set[str]] = {}
-    if foto_activa and candidatos_limitados:
+    urls_revocadas_por_peticion: Dict[int, Set[str]] = {}
+    foto_habilitada = foto_activa
+    if foto_habilitada and candidatos_limitados:
         dominios_permitidos = obtener_config_imagen_hash()['dominios_permitidos']
         ids_candidatos = [
             pid
@@ -338,20 +337,20 @@ def detectar_duplicados_ciudadano(
         ]
         if ids_candidatos:
             try:
-                urls_autorizadas_por_peticion = obtener_urls_autorizadas(ids_candidatos) or {}
+                urls_revocadas_por_peticion = obtener_urls_revocadas(ids_candidatos) or {}
             except Exception:
                 logger.exception(
-                    "Error al consultar autorizaciones de fotos para el detector ciudadano; "
+                    "Error al consultar revocaciones de fotos para el detector ciudadano; "
                     "se omiten fotografías en la respuesta."
                 )
-                urls_autorizadas_por_peticion = {}
+                foto_habilitada = False
 
     posibles_duplicados = [
         _mapear_candidato_ciudadano(
             candidato,
-            foto_activa=foto_activa,
+            foto_activa=foto_habilitada,
             dominios_permitidos=dominios_permitidos,
-            urls_autorizadas=urls_autorizadas_por_peticion.get(
+            urls_revocadas=urls_revocadas_por_peticion.get(
                 _normalizar_id_peticion(candidato.get('id_peticion'))
             ),
             incluir_visual_dinov2=dinov2_activo,
@@ -364,12 +363,12 @@ def detectar_duplicados_ciudadano(
             key=lambda c: (
                 not c.get('coincidencia_imagen', False),
                 not c.get('coincidencia_gps', False),
+                not c['tiene_fotografia'],
                 -(
                     float(c['porcentaje_similitud_visual'])
                     if c.get('porcentaje_similitud_visual') is not None
                     else -1.0
                 ),
-                not c['tiene_fotografia'],
             ),
         )
     else:

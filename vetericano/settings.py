@@ -293,6 +293,7 @@ REST_FRAMEWORK = {
     'DEFAULT_THROTTLE_RATES': {
         'duplicados_ciudadano_rafaga': '10/min',
         'duplicados_ciudadano_sostenido': '60/hour',
+        'adopcion_solicitud': '10/min',
     },
 }
 
@@ -675,6 +676,12 @@ GOOGLE_OAUTH_ALLOWED_HOSTED_DOMAINS = tuple(
 # ─── Triaje Inteligente IA (orquestación con n8n) ────────────────────────────────────────
 # Apagado por defecto hasta completar pruebas, migración y despliegue centralizado de n8n.
 TRIAJE_ASIGNACION_AUTOMATICA = _leer_env_bool('TRIAJE_ASIGNACION_AUTOMATICA', default=False)
+TRIAJE_DJANGO_ACTIVO = _leer_env_bool('TRIAJE_DJANGO_ACTIVO', default=False)
+TRIAJE_GEMINI_MODELO = os.environ.get('TRIAJE_GEMINI_MODELO', '').strip()
+TRIAJE_GEMINI_DEMOS_AUTOMATICAS = _leer_env_bool('TRIAJE_GEMINI_DEMOS_AUTOMATICAS', default=False)
+TRIAJE_GEMINI_TIMEOUT_SEGUNDOS = _leer_env_float_rango(
+    'TRIAJE_GEMINI_TIMEOUT_SEGUNDOS', default=20.0, min_val=2.0, max_val=45.0,
+)
 TRIAJE_N8N_ACTIVO = _leer_env_bool('TRIAJE_N8N_ACTIVO', default=False)
 TRIAJE_N8N_WEBHOOK_URL = os.environ.get('TRIAJE_N8N_WEBHOOK_URL', '').strip()
 TRIAJE_N8N_WEBHOOK_SECRET = os.environ.get('TRIAJE_N8N_WEBHOOK_SECRET', '').strip()
@@ -745,5 +752,31 @@ try:
     )
 except (TypeError, ValueError):
     TRIAJE_MAX_CASOS_ACTIVOS_VETERINARIO = 0
+
+
+# ─── Analítica Institucional con Databricks SQL Warehouse ────────────────────────────────
+# Fail-closed: apagado por defecto hasta configurar host, warehouse y token en entorno.
+DATABRICKS_ACTIVO = _leer_env_bool('DATABRICKS_ACTIVO', default=False)
+DATABRICKS_HOST = os.environ.get('DATABRICKS_HOST', '').strip().rstrip('/')
+DATABRICKS_WAREHOUSE_ID = os.environ.get('DATABRICKS_WAREHOUSE_ID', '').strip()
+DATABRICKS_HTTP_PATH = os.environ.get('DATABRICKS_HTTP_PATH', '').strip()
+DATABRICKS_TOKEN = os.environ.get('DATABRICKS_TOKEN', '').strip()
+DATABRICKS_CATALOG = os.environ.get('DATABRICKS_CATALOG', 'workspace').strip() or 'workspace'
+DATABRICKS_SCHEMA = os.environ.get('DATABRICKS_SCHEMA', 'vetericano').strip() or 'vetericano'
+try:
+    DATABRICKS_CACHE_TTL_SEGUNDOS = max(
+        30,
+        min(3600, int(os.environ.get('DATABRICKS_CACHE_TTL_SEGUNDOS', '300'))),
+    )
+except (TypeError, ValueError):
+    DATABRICKS_CACHE_TTL_SEGUNDOS = 300
+DATABRICKS_TIMEOUT_SEGUNDOS = _leer_env_float_rango(
+    'DATABRICKS_TIMEOUT_SEGUNDOS',
+    default=30.0,
+    min_val=5.0,
+    max_val=120.0,
+)
+DATABRICKS_EMBED_URL = os.environ.get('DATABRICKS_EMBED_URL', '').strip()
+
 
 

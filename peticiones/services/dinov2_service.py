@@ -339,7 +339,7 @@ def _leer_embedding_bd(
             dimension_esperada=DINOV2_EMBEDDING_DIM,
         )
     except Exception as exc:
-        logger.debug("Caché BD de embeddings omitida al leer (%s): %s", url_imagen, exc)
+        logger.debug("Caché BD de embeddings omitida al leer (%s).", type(exc).__name__)
         return None
 
 
@@ -365,7 +365,7 @@ def _guardar_embedding_bd(
             },
         )
     except Exception as exc:
-        logger.debug("Caché BD de embeddings omitida al guardar (%s): %s", url_imagen, exc)
+        logger.debug("Caché BD de embeddings omitida al guardar (%s).", type(exc).__name__)
 
 
 def obtener_embedding_desde_url(
@@ -503,7 +503,7 @@ def precargar_embeddings_bd(
             if cache is not None:
                 cache[url_reg] = emb_norm
     except Exception as exc:
-        logger.debug("Precarga batch de embeddings BD omitida: %s", exc)
+        logger.debug("Precarga batch de embeddings BD omitida (%s).", type(exc).__name__)
     return encontrados
 
 

@@ -309,10 +309,10 @@ def _descargar_bytes_url_validada(
                 return None
             return bytes(acumulado)
         except requests.RequestException as exc:
-            logger.warning("Fallo controlado descargando imagen Cloudinary (%s): %s", hostname, exc)
+            logger.warning("Fallo controlado descargando imagen Cloudinary (%s): %s", hostname, type(exc).__name__)
             return None
         except Exception as exc:
-            logger.warning("Error inesperado descargando imagen Cloudinary (%s): %s", hostname, exc)
+            logger.warning("Error inesperado descargando imagen Cloudinary (%s): %s", hostname, type(exc).__name__)
             return None
         finally:
             if resp is not None:
