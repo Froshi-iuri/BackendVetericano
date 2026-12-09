@@ -779,4 +779,15 @@ DATABRICKS_TIMEOUT_SEGUNDOS = _leer_env_float_rango(
 DATABRICKS_EMBED_URL = os.environ.get('DATABRICKS_EMBED_URL', '').strip()
 
 
+# ─── Integración Adopciones + n8n ────────────────────────────────────────────────────────
+ADOPCIONES_N8N_ACTIVO = _leer_env_bool('ADOPCIONES_N8N_ACTIVO', default=False)
+ADOPCIONES_N8N_WEBHOOK_URL = os.environ.get('ADOPCIONES_N8N_WEBHOOK_URL', '').strip()
+ADOPCIONES_N8N_TIMEOUT_SEGUNDOS = _leer_env_float_rango(
+    'ADOPCIONES_N8N_TIMEOUT_SEGUNDOS',
+    default=5,
+    min_val=0.5,
+    max_val=30.0,
+)
+
+
 

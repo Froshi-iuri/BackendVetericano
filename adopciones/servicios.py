@@ -7,6 +7,7 @@ from django.db import IntegrityError, transaction
 from django.utils import timezone
 from PIL import Image
 
+from adopciones import integracion_n8n
 from adopciones.models import PublicacionAdopcion, SolicitudAdopcion
 from animales.models import Animal
 from peticiones import utils as peticiones_utils
@@ -160,6 +161,7 @@ def publicar(animal, usuario, descripcion, archivos) -> PublicacionAdopcion:
                 roles=(1, 2, 3),
                 referencia={'id_animal': animal.pk},
             )
+            integracion_n8n.programar_notificacion_publicacion(publicacion)
     except IntegrityError:
         raise ErrorAdopcion('ya_publicado', 'Este animal ya está publicado en adopción.')
 
