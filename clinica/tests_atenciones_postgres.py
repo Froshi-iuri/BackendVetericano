@@ -475,3 +475,293 @@ class AtencionesConcurrenciaTests(_BaseAtenciones, VetericanoTransactionTestCase
         self.assertTrue(all(c == 201 for c, _ in resultados), resultados)
         self.assertEqual(Consulta.objects.filter(id_historia=self.hc_toby).count(), self.HILOS)
         self.assertEqual(AtencionClinica.objects.filter(veterinario=self.vet1).count(), self.HILOS)
+
+
+@skipUnless(_es_postgresql(), 'Requiere PostgreSQL local aislado')
+class SuperAdminReportesFiltroVeterinarioPostgresTests(_BaseAtenciones, VetericanoTestCase):
+    """
+    Validación integral de CP-021 / PROD-D3 / HU-010 sobre PostgreSQL local aislado.
+    Comprueba que peticiones y atenciones clínicas usen el mismo criterio de filtrado
+    por veterinario (ID único, nombre, apellido y nombre completo) y cumplan CA-01..CA-08.
+    """
+
+    URL_ESTADISTICAS_SA = '/api/super-administrador/reportes/estadisticas/'
+    URL_PETICIONES_SA = '/api/super-administrador/reportes/peticiones/'
+    URL_ATENDIDAS_SA = '/api/super-administrador/reportes/atendidas/'
+
+    def setUp(self):
+        super().setUp()
+        self.client = APIClient()
+        rol_super, _ = Rol.objects.get_or_create(id_rol=5, defaults={'nombre_rol': 'Super Administrador'})
+        self.super_admin = crear_usuario(
+            rol_id=rol_super.id_rol,
+            nombre='Sofia',
+            apellido='SuperAdmin',
+            email='super.cp021@cba.test',
+        )
+        self.h_super = obtener_headers_jwt(self.super_admin)
+
+        self.vet1 = crear_usuario(rol_id=3, nombre='Ana', apellido='Morales', email='ana.morales.cp021@cba.test')
+        self.vet2 = crear_usuario(rol_id=3, nombre='Bruno', apellido='Salazar', email='bruno.salazar.cp021@cba.test')
+        self.vet3_sin_atenciones = crear_usuario(
+            rol_id=3,
+            nombre='Camila',
+            apellido='Rios',
+            email='camila.rios.cp021@cba.test',
+        )
+        self.h_vet1 = obtener_headers_jwt(self.vet1)
+        self.h_vet2 = obtener_headers_jwt(self.vet2)
+
+        self.toby, self.hc_toby = crear_animal_con_historia(nombre='TobyCP021', sexo='Macho')
+        self.luna, self.hc_luna = crear_animal_con_historia(nombre='LunaCP021')
+        self.max_animal, self.hc_max = crear_animal_con_historia(nombre='MaxCP021', sexo='Macho')
+
+        self.peticionario = crear_usuario(rol_id=4, nombre='Pedro', apellido='Ciudadano', email='pedro.cp021@cba.test')
+        self.est_pendiente = EstadoPeticiones.objects.create(nombre='Pendiente CP021', activo=True)
+        self.est_atendida = EstadoPeticiones.objects.create(nombre='Atendida CP021', activo=True)
+
+        # Peticiones aisladas: vet1 (2: 1 atendida + 1 pendiente), vet2 (1 atendida), vet3 (1 atendida, 0 atenciones)
+        from datetime import datetime
+        from django.utils import timezone
+        from peticiones.models import Peticiones
+
+        self.fecha_enero = timezone.make_aware(datetime(2026, 1, 15, 10, 0, 0))
+        self.fecha_febrero = timezone.make_aware(datetime(2026, 2, 20, 14, 0, 0))
+
+        self.p_vet1_a = crear_peticion_visita(
+            peticionario=self.peticionario,
+            veterinario=self.vet1,
+            estado_id=self.est_atendida.id_estado,
+            radicado='RAD-CP021-V1A',
+        )
+        self.p_vet1_b = crear_peticion_visita(
+            peticionario=self.peticionario,
+            veterinario=self.vet1,
+            estado_id=self.est_pendiente.id_estado,
+            radicado='RAD-CP021-V1B',
+        )
+        self.p_vet2 = crear_peticion_visita(
+            peticionario=self.peticionario,
+            veterinario=self.vet2,
+            estado_id=self.est_atendida.id_estado,
+            radicado='RAD-CP021-V2',
+        )
+        self.p_vet3 = crear_peticion_visita(
+            peticionario=self.peticionario,
+            veterinario=self.vet3_sin_atenciones,
+            estado_id=self.est_atendida.id_estado,
+            radicado='RAD-CP021-V3',
+        )
+
+        Peticiones.objects.filter(pk=self.p_vet1_a.pk).update(fecha=self.fecha_enero)
+        Peticiones.objects.filter(pk=self.p_vet1_b.pk).update(fecha=self.fecha_febrero)
+        Peticiones.objects.filter(pk=self.p_vet2.pk).update(fecha=self.fecha_enero)
+        Peticiones.objects.filter(pk=self.p_vet3.pk).update(fecha=self.fecha_febrero)
+
+        # Atenciones clínicas reales:
+        # vet1 -> 3 finalizadas sobre 2 animales distintos (2 en enero, 1 en febrero)
+        # vet2 -> 1 finalizada en enero (+ 1 ANULADA que no debe contar)
+        # vet3 -> 0 atenciones clínicas
+        r1 = self._guardar_expediente(self.h_vet1, self.toby.id_animal, 'cp021-v1-1')
+        self.assertEqual(r1.status_code, status.HTTP_201_CREATED, r1.data)
+        r2 = self._guardar_expediente(self.h_vet1, self.toby.id_animal, 'cp021-v1-2')
+        self.assertEqual(r2.status_code, status.HTTP_201_CREATED, r2.data)
+        r3 = self._guardar_expediente(self.h_vet1, self.luna.id_animal, 'cp021-v1-3')
+        self.assertEqual(r3.status_code, status.HTTP_201_CREATED, r3.data)
+        r4 = self._guardar_expediente(self.h_vet2, self.max_animal.id_animal, 'cp021-v2-1')
+        self.assertEqual(r4.status_code, status.HTTP_201_CREATED, r4.data)
+
+        AtencionClinica.objects.filter(clave_idempotencia__in=['cp021-v1-1', 'cp021-v1-2', 'cp021-v2-1']).update(
+            fecha_inicio=self.fecha_enero,
+            fecha_fin=self.fecha_enero,
+        )
+        AtencionClinica.objects.filter(clave_idempotencia='cp021-v1-3').update(
+            fecha_inicio=self.fecha_febrero,
+            fecha_fin=self.fecha_febrero,
+        )
+
+        consulta_anulada = Consulta.objects.create(id_historia=self.hc_max, motivo_consulta='Anulada CP021')
+        AtencionClinica.objects.create(
+            veterinario=self.vet2,
+            animal=self.max_animal,
+            historia=self.hc_max,
+            consulta=consulta_anulada,
+            clave_idempotencia='cp021-v2-anulada',
+            estado=AtencionClinica.ESTADO_ANULADA,
+            fecha_inicio=self.fecha_enero,
+            fecha_fin=self.fecha_enero,
+        )
+
+    def test_ca01_consulta_general_sin_filtros(self):
+        """CA-01: sin filtros devuelve totales generales consistentes de peticiones y atenciones clínicas."""
+        r_est = self.client.get(self.URL_ESTADISTICAS_SA, **self.h_super)
+        self.assertEqual(r_est.status_code, status.HTTP_200_OK, r_est.data)
+        self.assertEqual(r_est.data['total_peticiones'], 4)
+        self.assertEqual(r_est.data['casos_atendidos'], 3)
+        self.assertEqual(r_est.data['total_atenciones_clinicas'], 4)
+        self.assertEqual(r_est.data['total_animales_unicos_atendidos'], 3)
+        self.assertEqual(
+            r_est.data['resumen_atenciones_clinicas'],
+            {'total_atenciones_clinicas': 4, 'total_animales_unicos_atendidos': 3},
+        )
+        ids_atenciones = {item['id_veterinario'] for item in r_est.data['atenciones_por_veterinario']}
+        self.assertEqual(ids_atenciones, {self.vet1.id_usuario, self.vet2.id_usuario})
+
+    def test_ca02_ca03_ca04_filtro_por_veterinario_id_y_nombre_cambio_y_limpieza(self):
+        """CA-02, CA-03 y CA-04: filtrar por vet1, cambiar a vet2 (por ID, nombre, apellido y nombre completo) y limpiar."""
+        # CA-02: vet1 por ID, nombre, apellido, nombre completo y alias
+        for query in (
+            f'veterinario={self.vet1.id_usuario}',
+            'veterinario=Ana',
+            'veterinario=Morales',
+            'veterinario=Ana%20Morales',
+            f'asignado_a={self.vet1.id_usuario}',
+            'id_veterinario=Ana%20Morales',
+        ):
+            with self.subTest(vet='vet1', query=query):
+                r_est = self.client.get(f'{self.URL_ESTADISTICAS_SA}?{query}', **self.h_super)
+                self.assertEqual(r_est.status_code, status.HTTP_200_OK, r_est.data)
+                self.assertEqual(r_est.data['total_peticiones'], 2)
+                self.assertEqual(r_est.data['casos_atendidos'], 1)
+                self.assertEqual(r_est.data['total_atenciones_clinicas'], 3)
+                self.assertEqual(r_est.data['total_animales_unicos_atendidos'], 2)
+                self.assertEqual(
+                    [v['id_veterinario'] for v in r_est.data['atenciones_por_veterinario']],
+                    [self.vet1.id_usuario],
+                )
+                self.assertEqual(
+                    [v['id_veterinario'] for v in r_est.data['por_veterinario']],
+                    [self.vet1.id_usuario],
+                )
+
+                r_pet = self.client.get(f'{self.URL_PETICIONES_SA}?{query}', **self.h_super)
+                self.assertEqual(r_pet.status_code, status.HTTP_200_OK)
+                self.assertEqual(len(r_pet.data), 2)
+
+                r_ate = self.client.get(f'{self.URL_ATENDIDAS_SA}?{query}', **self.h_super)
+                self.assertEqual(r_ate.status_code, status.HTTP_200_OK)
+                self.assertEqual(len(r_ate.data), 1)
+
+        # CA-03: cambio de selección a vet2 (por ID y por nombre completo)
+        for query in (
+            f'veterinario={self.vet2.id_usuario}',
+            'veterinario=Bruno',
+            'veterinario=Bruno%20Salazar',
+        ):
+            with self.subTest(vet='vet2', query=query):
+                r_est = self.client.get(f'{self.URL_ESTADISTICAS_SA}?{query}', **self.h_super)
+                self.assertEqual(r_est.status_code, status.HTTP_200_OK, r_est.data)
+                self.assertEqual(r_est.data['total_peticiones'], 1)
+                self.assertEqual(r_est.data['casos_atendidos'], 1)
+                self.assertEqual(r_est.data['total_atenciones_clinicas'], 1)
+                self.assertEqual(r_est.data['total_animales_unicos_atendidos'], 1)
+                self.assertEqual(
+                    [v['id_veterinario'] for v in r_est.data['atenciones_por_veterinario']],
+                    [self.vet2.id_usuario],
+                )
+
+        # CA-04: limpieza del filtro (sin parámetro o vacío) recupera totales generales
+        for query in ('', '?veterinario='):
+            r_limpio = self.client.get(f'{self.URL_ESTADISTICAS_SA}{query}', **self.h_super)
+            self.assertEqual(r_limpio.status_code, status.HTTP_200_OK)
+            self.assertEqual(r_limpio.data['total_peticiones'], 4)
+            self.assertEqual(r_limpio.data['total_atenciones_clinicas'], 4)
+
+    def test_ca05_veterinario_sin_atenciones_clinicas_muestra_cero(self):
+        """CA-05: veterinario con peticiones pero 0 atenciones clínicas devuelve 0 y no filtra datos de otros."""
+        for query in (f'veterinario={self.vet3_sin_atenciones.id_usuario}', 'veterinario=Camila', 'veterinario=Camila%20Rios'):
+            with self.subTest(query=query):
+                r = self.client.get(f'{self.URL_ESTADISTICAS_SA}?{query}', **self.h_super)
+                self.assertEqual(r.status_code, status.HTTP_200_OK, r.data)
+                self.assertEqual(r.data['total_peticiones'], 1)
+                self.assertEqual(r.data['casos_atendidos'], 1)
+                self.assertEqual(r.data['total_atenciones_clinicas'], 0)
+                self.assertEqual(r.data['total_animales_unicos_atendidos'], 0)
+                self.assertEqual(r.data['atenciones_por_veterinario'], [])
+                self.assertEqual(r.data['por_veterinario'][0]['id_veterinario'], self.vet3_sin_atenciones.id_usuario)
+                self.assertEqual(r.data['por_veterinario'][0]['total_atenciones_clinicas'], 0)
+
+    def test_ca06_identificador_o_nombre_inexistente_devuelve_cero_sin_error(self):
+        """CA-06: ID inexistente, negativo o nombre inexistente no devuelve datos globales ni produce error 500."""
+        for query in ('veterinario=999999', 'veterinario=-5', 'veterinario=NoExisteXYZ'):
+            with self.subTest(query=query):
+                r_est = self.client.get(f'{self.URL_ESTADISTICAS_SA}?{query}', **self.h_super)
+                self.assertEqual(r_est.status_code, status.HTTP_200_OK, r_est.data)
+                self.assertEqual(r_est.data['total_peticiones'], 0)
+                self.assertEqual(r_est.data['casos_atendidos'], 0)
+                self.assertEqual(r_est.data['total_atenciones_clinicas'], 0)
+                self.assertEqual(r_est.data['total_animales_unicos_atendidos'], 0)
+                self.assertEqual(r_est.data['por_veterinario'], [])
+                self.assertEqual(r_est.data['atenciones_por_veterinario'], [])
+
+                r_ate = self.client.get(f'{self.URL_ATENDIDAS_SA}?{query}', **self.h_super)
+                self.assertEqual(r_ate.status_code, status.HTTP_200_OK)
+                self.assertEqual(r_ate.data, [])
+
+    def test_ca07_seguridad_solo_super_administrador_activo(self):
+        """CA-07: otros roles (1, 2, 3, 4), sin token y Super Admin inactivo reciben 401/403."""
+        admin = crear_usuario(rol_id=1, email='admin.cp021@cba.test')
+        juridico = crear_usuario(rol_id=2, email='juridico.cp021@cba.test')
+        super_inactivo = crear_usuario(rol_id=5, activo=False, email='super.inactivo.cp021@cba.test')
+
+        r_anon = self.client.get(f'{self.URL_ESTADISTICAS_SA}?veterinario=Ana')
+        self.assertEqual(r_anon.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        for usuario in (admin, juridico, self.vet1, self.peticionario):
+            with self.subTest(rol=usuario.id_rol_id, activo=usuario.activo):
+                headers = obtener_headers_jwt(usuario)
+                for url in (
+                    f'{self.URL_ESTADISTICAS_SA}?veterinario=Ana',
+                    f'{self.URL_PETICIONES_SA}?veterinario=Ana',
+                    f'{self.URL_ATENDIDAS_SA}?veterinario=Ana',
+                ):
+                    r = self.client.get(url, **headers)
+                    self.assertEqual(r.status_code, status.HTTP_403_FORBIDDEN)
+
+        headers_inactivo = obtener_headers_jwt(super_inactivo)
+        for url in (
+            f'{self.URL_ESTADISTICAS_SA}?veterinario=Ana',
+            f'{self.URL_PETICIONES_SA}?veterinario=Ana',
+            f'{self.URL_ATENDIDAS_SA}?veterinario=Ana',
+        ):
+            r = self.client.get(url, **headers_inactivo)
+            self.assertIn(r.status_code, (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN))
+
+    def test_ca08_compatibilidad_filtros_fecha_rango_y_estado(self):
+        """CA-08: filtros de fecha exacta, rango de fechas y estado conservan funcionamiento junto con veterinario."""
+        # Fecha exacta 2026-01-15 + vet1 (por nombre): 1 petición atendida y 2 atenciones sobre 1 animal (Toby)
+        r_fecha = self.client.get(
+            f'{self.URL_ESTADISTICAS_SA}?fecha=2026-01-15&veterinario=Ana%20Morales',
+            **self.h_super,
+        )
+        self.assertEqual(r_fecha.status_code, status.HTTP_200_OK, r_fecha.data)
+        self.assertEqual(r_fecha.data['total_peticiones'], 1)
+        self.assertEqual(r_fecha.data['total_atenciones_clinicas'], 2)
+        self.assertEqual(r_fecha.data['total_animales_unicos_atendidos'], 1)
+
+        # Rango febrero + vet1 (por ID): 1 petición pendiente y 1 atención sobre Luna
+        r_rango = self.client.get(
+            f'{self.URL_ESTADISTICAS_SA}?fecha_desde=2026-02-01&fecha_hasta=2026-02-28&veterinario={self.vet1.id_usuario}',
+            **self.h_super,
+        )
+        self.assertEqual(r_rango.status_code, status.HTTP_200_OK, r_rango.data)
+        self.assertEqual(r_rango.data['total_peticiones'], 1)
+        self.assertEqual(r_rango.data['casos_atendidos'], 0)
+        self.assertEqual(r_rango.data['total_atenciones_clinicas'], 1)
+        self.assertEqual(r_rango.data['total_animales_unicos_atendidos'], 1)
+
+        # Estado + vet1 (por nombre): estado filtra solo peticiones, atenciones permanecen filtradas por vet1
+        r_estado = self.client.get(
+            f'{self.URL_ESTADISTICAS_SA}?id_estado={self.est_pendiente.id_estado}&veterinario=Ana',
+            **self.h_super,
+        )
+        self.assertEqual(r_estado.status_code, status.HTTP_200_OK, r_estado.data)
+        self.assertEqual(r_estado.data['total_peticiones'], 1)
+        self.assertEqual(r_estado.data['total_atenciones_clinicas'], 3)
+
+        # Fecha inválida -> 400 Bad Request
+        r_invalida = self.client.get(
+            f'{self.URL_ESTADISTICAS_SA}?fecha=2026-99-99&veterinario=Ana',
+            **self.h_super,
+        )
+        self.assertEqual(r_invalida.status_code, status.HTTP_400_BAD_REQUEST)
