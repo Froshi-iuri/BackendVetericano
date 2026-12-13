@@ -7,11 +7,11 @@ from rest_framework.views import APIView
 from dashboard.services.databricks_service import (
     DatabricksConfigError,
     DatabricksQueryError,
+    DatabricksWarehouseStartingError,
     obtener_analitica_databricks,
     sincronizar_hacia_databricks,
 )
 from users.api.permissions import es_administrador, es_super_administrador
-from users.models import Usuarios
 from .serializers import DashboardSerializer
 
 
@@ -33,20 +33,52 @@ class DashboardView(generics.RetrieveAPIView):
         return self.request.user
 
 
+def _extraer_filtros_analitica(request) -> dict:
+    """Extrae parámetros opcionales de filtrado desde query_params o cuerpo."""
+    params = request.query_params
+    datos = request.data if isinstance(getattr(request, 'data', None), dict) else {}
+    kwargs = {}
+    dias = params.get('dias') or datos.get('dias')
+    horizonte = params.get('horizonte') or datos.get('horizonte')
+    tipo = params.get('tipo') if 'tipo' in params else datos.get('tipo')
+    especie = params.get('especie') if 'especie' in params else datos.get('especie')
+    if dias is not None:
+        kwargs['dias'] = dias
+    if horizonte is not None:
+        kwargs['horizonte'] = horizonte
+    if tipo is not None:
+        kwargs['tipo'] = tipo
+    if especie is not None:
+        kwargs['especie'] = especie
+    return kwargs
+
+
 class AnaliticaDatabricksResumenView(APIView):
     """
-    Consulta las métricas consolidadas en Databricks SQL Warehouse (con caché)
-    y utiliza respaldo operativo de Supabase si Databricks no está activo/disponible.
+    Consulta las métricas consolidadas y proyecciones SQL en Databricks SQL Warehouse
+    (con caché y filtros por ventana temporal, horizonte, tipo de petición y especie),
+    utilizando respaldo operativo de Supabase si Databricks no está activo/disponible.
     """
 
     permission_classes = [IsAuthenticated, EsAdminOSuperAdmin]
 
     def get(self, request):
         forzar = str(request.query_params.get('refresh', '')).strip().lower() in ('1', 'true', 'si', 'yes')
+        filtros_kwargs = _extraer_filtros_analitica(request)
         try:
-            datos = obtener_analitica_databricks(forzar_refresco=forzar)
+            datos = obtener_analitica_databricks(forzar_refresco=forzar, **filtros_kwargs)
         except DatabricksConfigError as exc:
             return Response({'detail': str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        except DatabricksWarehouseStartingError as exc:
+            return Response(
+                {
+                    'detail': str(exc),
+                    'sincronizado': False,
+                    'warehouse_iniciando': True,
+                    'reintentar_en_segundos': 20,
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
         except DatabricksQueryError as exc:
             return Response({'detail': str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
         return Response(datos, status=status.HTTP_200_OK)
@@ -54,8 +86,8 @@ class AnaliticaDatabricksResumenView(APIView):
 
 class AnaliticaDatabricksSincronizarView(APIView):
     """
-    Extrae agregados sin PII desde Supabase y los sincroniza hacia Databricks.
-    Mantiene comportamiento fail-closed si Databricks no está activo o configurado.
+    Extrae agregados y hechos operativos sin PII desde Supabase y los sincroniza
+    hacia Databricks. Mantiene comportamiento fail-closed si Databricks no está activo.
     """
 
     permission_classes = [IsAuthenticated, EsAdminOSuperAdmin]
@@ -70,14 +102,27 @@ class AnaliticaDatabricksSincronizarView(APIView):
             )
             and str(getattr(settings, 'DATABRICKS_TOKEN', '') or '').strip()
         )
+        filtros_kwargs = _extraer_filtros_analitica(request)
         try:
             sincronizacion = sincronizar_hacia_databricks()
-            analitica = obtener_analitica_databricks(forzar_refresco=True)
+            analitica = obtener_analitica_databricks(forzar_refresco=True, **filtros_kwargs)
         except DatabricksConfigError as exc:
             return Response(
                 {
                     'detail': str(exc),
                     'sincronizado': False,
+                    'databricks_activo': databricks_activo,
+                    'configurado': configurado,
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        except DatabricksWarehouseStartingError as exc:
+            return Response(
+                {
+                    'detail': str(exc),
+                    'sincronizado': False,
+                    'warehouse_iniciando': True,
+                    'reintentar_en_segundos': 20,
                     'databricks_activo': databricks_activo,
                     'configurado': configurado,
                 },
