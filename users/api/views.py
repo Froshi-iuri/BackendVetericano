@@ -962,6 +962,50 @@ def _obtener_filtro_casos_atendidos() -> Q:
     )
 
 
+def _extraer_parametro_veterinario(query_params) -> str:
+    """Extrae y normaliza el parámetro de veterinario desde los aliases soportados."""
+    params = query_params or {}
+    vet_raw = (
+        params.get('veterinario')
+        or params.get('asignado_a')
+        or params.get('id_veterinario')
+        or params.get('veterinario_asignado')
+        or ''
+    )
+    return str(vet_raw).strip()
+
+
+def _aplicar_filtro_veterinario(queryset, campo_relacion: str, query_params):
+    """
+    Aplica el mismo criterio de filtrado por veterinario tanto sobre Peticiones
+    (campo_relacion='asignado_a') como sobre AtencionClinica (campo_relacion='veterinario').
+    Soporta identificador numérico único (id_usuario) y coincidencia textual por
+    nombre, apellido o nombre completo.
+    """
+    vet_raw = _extraer_parametro_veterinario(query_params)
+    if not vet_raw:
+        return queryset
+    if vet_raw.isdigit():
+        return queryset.filter(**{f'{campo_relacion}_id': int(vet_raw)})
+    condicion = Q()
+    for token in vet_raw.split():
+        condicion &= (
+            Q(**{f'{campo_relacion}__nombre__icontains': token})
+            | Q(**{f'{campo_relacion}__apellido__icontains': token})
+        )
+    return queryset.filter(condicion)
+
+
+def _parsear_fecha_segura(raw: str):
+    """Parsea 'YYYY-MM-DD' devolviendo None ante formato o fecha de calendario inválida."""
+    if not raw:
+        return None
+    try:
+        return parse_date(raw)
+    except ValueError:
+        return None
+
+
 def _filtrar_atenciones_reportes(queryset, query_params):
     """
     Aplica a ``atencion_clinica`` los mismos filtros de fecha y veterinario de los reportes
@@ -969,26 +1013,16 @@ def _filtrar_atenciones_reportes(queryset, query_params):
     ``_aplicar_filtros_reportes_peticiones``; los filtros de estado de petición no aplican.
     """
     params = query_params or {}
-    fecha_raw = (params.get('fecha') or '').strip()
-    fecha = parse_date(fecha_raw) if fecha_raw else None
+    fecha = _parsear_fecha_segura((params.get('fecha') or '').strip())
     if fecha:
         queryset = queryset.filter(fecha_inicio__date=fecha)
-    desde_raw = (params.get('fecha_desde') or params.get('fecha_inicio') or '').strip()
-    if desde_raw and parse_date(desde_raw):
-        queryset = queryset.filter(fecha_inicio__date__gte=parse_date(desde_raw))
-    hasta_raw = (params.get('fecha_hasta') or params.get('fecha_fin') or '').strip()
-    if hasta_raw and parse_date(hasta_raw):
-        queryset = queryset.filter(fecha_inicio__date__lte=parse_date(hasta_raw))
-    vet_raw = str(
-        params.get('veterinario')
-        or params.get('asignado_a')
-        or params.get('id_veterinario')
-        or params.get('veterinario_asignado')
-        or ''
-    ).strip()
-    if vet_raw.isdigit():
-        queryset = queryset.filter(veterinario_id=int(vet_raw))
-    return queryset
+    desde = _parsear_fecha_segura((params.get('fecha_desde') or params.get('fecha_inicio') or '').strip())
+    if desde:
+        queryset = queryset.filter(fecha_inicio__date__gte=desde)
+    hasta = _parsear_fecha_segura((params.get('fecha_hasta') or params.get('fecha_fin') or '').strip())
+    if hasta:
+        queryset = queryset.filter(fecha_inicio__date__lte=hasta)
+    return _aplicar_filtro_veterinario(queryset, 'veterinario', params)
 
 
 def _aplicar_filtros_reportes_peticiones(queryset, query_params):
@@ -1002,7 +1036,7 @@ def _aplicar_filtros_reportes_peticiones(queryset, query_params):
     # 1. Filtro por fecha exacta (YYYY-MM-DD)
     fecha_raw = (params.get('fecha') or '').strip()
     if fecha_raw:
-        fecha_parsed = parse_date(fecha_raw)
+        fecha_parsed = _parsear_fecha_segura(fecha_raw)
         if not fecha_parsed:
             raise serializers.ValidationError({
                 'fecha': "Formato de fecha inválido. Use el formato 'YYYY-MM-DD'."
@@ -1012,7 +1046,7 @@ def _aplicar_filtros_reportes_peticiones(queryset, query_params):
     # 2. Filtro por rango de fechas (fecha_desde / fecha_inicio, fecha_hasta / fecha_fin)
     fecha_desde_raw = (params.get('fecha_desde') or params.get('fecha_inicio') or '').strip()
     if fecha_desde_raw:
-        fecha_desde_parsed = parse_date(fecha_desde_raw)
+        fecha_desde_parsed = _parsear_fecha_segura(fecha_desde_raw)
         if not fecha_desde_parsed:
             raise serializers.ValidationError({
                 'fecha_desde': "Formato de fecha_desde inválido. Use el formato 'YYYY-MM-DD'."
@@ -1021,7 +1055,7 @@ def _aplicar_filtros_reportes_peticiones(queryset, query_params):
 
     fecha_hasta_raw = (params.get('fecha_hasta') or params.get('fecha_fin') or '').strip()
     if fecha_hasta_raw:
-        fecha_hasta_parsed = parse_date(fecha_hasta_raw)
+        fecha_hasta_parsed = _parsear_fecha_segura(fecha_hasta_raw)
         if not fecha_hasta_parsed:
             raise serializers.ValidationError({
                 'fecha_hasta': "Formato de fecha_hasta inválido. Use el formato 'YYYY-MM-DD'."
@@ -1058,22 +1092,7 @@ def _aplicar_filtros_reportes_peticiones(queryset, query_params):
                 queryset = queryset.filter(id_estado__nombre__icontains=estado_raw)
 
     # 4. Filtro por veterinario asignado (veterinario, asignado_a, id_veterinario, veterinario_asignado)
-    vet_raw = (
-        params.get('veterinario')
-        or params.get('asignado_a')
-        or params.get('id_veterinario')
-        or params.get('veterinario_asignado')
-        or ''
-    )
-    vet_raw = str(vet_raw).strip()
-    if vet_raw:
-        if vet_raw.isdigit():
-            queryset = queryset.filter(asignado_a_id=int(vet_raw))
-        else:
-            queryset = queryset.filter(
-                Q(asignado_a__nombre__icontains=vet_raw)
-                | Q(asignado_a__apellido__icontains=vet_raw)
-            )
+    queryset = _aplicar_filtro_veterinario(queryset, 'asignado_a', params)
 
     return queryset
 

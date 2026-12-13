@@ -42,6 +42,7 @@ from users.api.views import (
     SuperAdminReporteAtendidasView,
     SuperAdminReporteEstadisticasView,
     _aplicar_filtros_reportes_peticiones,
+    _filtrar_atenciones_reportes,
 )
 from vetericano.urls import schema_view
 
@@ -311,3 +312,55 @@ class SuperAdministradorHTTPTestCase(SimpleTestCase):
         ]
         for ruta in rutas_esperadas:
             self.assertIn(ruta, paths, f"Falta documentar {ruta} en Swagger")
+
+    def test_08_filtro_veterinario_consistente_en_peticiones_y_atenciones_por_id_y_texto(self):
+        """CP-021 / PROD-D3: verifica paridad de filtrado entre peticiones y atenciones clínicas."""
+        for alias in ('veterinario', 'asignado_a', 'id_veterinario', 'veterinario_asignado'):
+            with self.subTest(caso='id_numerico', alias=alias):
+                qs_pet = MagicMock()
+                qs_pet.filter.return_value = qs_pet
+                qs_ate = MagicMock()
+                qs_ate.filter.return_value = qs_ate
+
+                _aplicar_filtros_reportes_peticiones(qs_pet, {alias: '14'})
+                _filtrar_atenciones_reportes(qs_ate, {alias: '14'})
+
+                qs_pet.filter.assert_called_once_with(asignado_a_id=14)
+                qs_ate.filter.assert_called_once_with(veterinario_id=14)
+
+        for valor in ('Ana', 'Morales', 'Ana Morales', 'NoExisteXYZ', '-5'):
+            with self.subTest(caso='textual', valor=valor):
+                qs_pet = MagicMock()
+                qs_pet.filter.return_value = qs_pet
+                qs_ate = MagicMock()
+                qs_ate.filter.return_value = qs_ate
+
+                _aplicar_filtros_reportes_peticiones(qs_pet, {'veterinario': valor})
+                _filtrar_atenciones_reportes(qs_ate, {'veterinario': valor})
+
+                self.assertEqual(qs_pet.filter.call_count, 1)
+                self.assertEqual(qs_ate.filter.call_count, 1)
+                q_pet = qs_pet.filter.call_args.args[0]
+                q_ate = qs_ate.filter.call_args.args[0]
+                self.assertEqual(str(q_pet).replace('asignado_a__', 'REL__'), str(q_ate).replace('veterinario__', 'REL__'))
+
+        # Vacío o espacios: no filtra ninguno de los dos QuerySets
+        qs_pet_vacio = MagicMock()
+        qs_ate_vacio = MagicMock()
+        _aplicar_filtros_reportes_peticiones(qs_pet_vacio, {'veterinario': '   '})
+        _filtrar_atenciones_reportes(qs_ate_vacio, {'veterinario': '   '})
+        qs_pet_vacio.filter.assert_not_called()
+        qs_ate_vacio.filter.assert_not_called()
+
+    def test_09_bloqueo_403_para_super_administrador_inactivo_en_reportes(self):
+        """CA-07: un Super Administrador inactivo no puede acceder a los reportes globales."""
+        super_inactivo = DummyUserSuperAdmin(id_usuario=501, rol_id=ROL_SUPER_ADMINISTRADOR, activo=False)
+        endpoints = [
+            (SuperAdminReportePeticionesView.as_view(), '/api/super-administrador/reportes/peticiones/?veterinario=14'),
+            (SuperAdminReporteAtendidasView.as_view(), '/api/super-administrador/reportes/atendidas/?veterinario=14'),
+            (SuperAdminReporteEstadisticasView.as_view(), '/api/super-administrador/reportes/estadisticas/?veterinario=14'),
+        ]
+        for view_fn, url in endpoints:
+            with self.subTest(url=url):
+                resp = self._dispatch(view_fn, 'GET', url, user=super_inactivo)
+                self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN)

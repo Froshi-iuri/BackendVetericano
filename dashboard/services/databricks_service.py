@@ -307,8 +307,14 @@ def ejecutar_sql_databricks(
             detalle = str(err_json.get('message') or err_json.get('error_code') or '')
         except ValueError:
             detalle = f'HTTP {resp.status_code}'
+        nota = ''
+        if resp.status_code == 400 and 'could not be processed by the warehouse' in detalle.lower():
+            nota = (
+                ' (El SQL Warehouse de Databricks está detenido, inactivo o con cómputo '
+                'bloqueado en el workspace; verifica su estado en Databricks).'
+            )
         raise DatabricksQueryError(
-            f'Databricks rechazó la consulta (HTTP {resp.status_code}): {detalle[:240]}'
+            f'Databricks rechazó la consulta (HTTP {resp.status_code}): {detalle[:240]}{nota}'
         )
 
     data = resp.json()
@@ -590,11 +596,12 @@ def extraer_resumen_operativo_supabase() -> Dict[str, Any]:
             or (visita['id_veterinario__id_sede__nombre'] if visita else None),
             default='CBA Popayán (Sede Única)',
         )
-        clave_terr = (fecha_dia.isoformat(), zona, sede, tipo)
+        fecha_terr = fecha_dia or date(1970, 1, 1)
+        clave_terr = (fecha_terr.isoformat(), zona, sede, tipo)
         acc = territorio_map.setdefault(
             clave_terr,
             {
-                'fecha': fecha_dia,
+                'fecha': fecha_terr,
                 'zona_barrio': zona,
                 'sede': sede,
                 'tipo': tipo,
@@ -1976,8 +1983,11 @@ def obtener_analitica_databricks(
             WHERE {where_pet}
         ),
         calendario AS (
-            SELECT EXPLODE(SEQUENCE(r.f_min, r.f_max, INTERVAL 1 DAY)) AS fecha, r.f_min, r.f_max
+            SELECT cal_t.fecha, LEAST(r.f_min, r.f_max) AS f_min, GREATEST(r.f_min, r.f_max) AS f_max
             FROM rango r
+            LATERAL VIEW EXPLODE(
+                SEQUENCE(LEAST(r.f_min, r.f_max), GREATEST(r.f_min, r.f_max), INTERVAL 1 DAY)
+            ) cal_t AS fecha
         ),
         diario AS (
             SELECT
@@ -2059,10 +2069,12 @@ def obtener_analitica_databricks(
             SELECT DISTINCT tipo FROM base
         ),
         cal AS (
-            SELECT t.tipo, d AS fecha, l.f_min, l.f_max
+            SELECT t.tipo, d AS fecha, LEAST(l.f_min, l.f_max) AS f_min, GREATEST(l.f_min, l.f_max) AS f_max
             FROM tipos t
             CROSS JOIN limites l
-            LATERAL VIEW EXPLODE(SEQUENCE(l.f_min, l.f_max, INTERVAL 1 DAY)) cal_t AS d
+            LATERAL VIEW EXPLODE(
+                SEQUENCE(LEAST(l.f_min, l.f_max), GREATEST(l.f_min, l.f_max), INTERVAL 1 DAY)
+            ) cal_t AS d
         ),
         serie AS (
             SELECT

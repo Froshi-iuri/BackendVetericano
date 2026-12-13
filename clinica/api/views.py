@@ -1,5 +1,6 @@
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
 from users.api.permissions import PermisoClinica
@@ -50,6 +51,16 @@ class RestrictDeleteProtectionMixin:
             )
 
 
+def _validar_id_query_param(valor, nombre_campo):
+    """Valida que el parámetro de consulta tenga solo dígitos antes de filtrar."""
+    if not valor:
+        return None
+    texto = str(valor).strip()
+    if not (texto.isascii() and texto.isdigit()):
+        raise ValidationError({nombre_campo: 'Debe ser un número.'})
+    return int(texto)
+
+
 class HistoriaClinicaViewSet(RestrictDeleteProtectionMixin, viewsets.ModelViewSet):
     queryset = HistoriaClinica.objects.all().order_by('-fecha_apertura', '-id_historia')
     serializer_class = HistoriaClinicaSerializer
@@ -58,8 +69,11 @@ class HistoriaClinicaViewSet(RestrictDeleteProtectionMixin, viewsets.ModelViewSe
 
     def get_queryset(self):
         queryset = super().get_queryset()
-        id_animal = self.request.query_params.get('id_animal')
-        if id_animal:
+        id_animal = _validar_id_query_param(
+            self.request.query_params.get('id_animal'),
+            'id_animal',
+        )
+        if id_animal is not None:
             queryset = queryset.filter(id_animal_id=id_animal)
         return queryset
 
@@ -148,11 +162,17 @@ class ConsultaViewSet(RestrictDeleteProtectionMixin, viewsets.ModelViewSet):
 
     def get_queryset(self):
         queryset = super().get_queryset().order_by('-fecha_hora', '-id_consulta')
-        id_animal = self.request.query_params.get('id_animal')
-        if id_animal:
+        id_animal = _validar_id_query_param(
+            self.request.query_params.get('id_animal'),
+            'id_animal',
+        )
+        if id_animal is not None:
             queryset = queryset.filter(id_historia__id_animal_id=id_animal)
-        id_historia = self.request.query_params.get('id_historia')
-        if id_historia:
+        id_historia = _validar_id_query_param(
+            self.request.query_params.get('id_historia'),
+            'id_historia',
+        )
+        if id_historia is not None:
             queryset = queryset.filter(id_historia_id=id_historia)
         ingresa_cba = self.request.query_params.get('ingresa_cba')
         if ingresa_cba is not None:

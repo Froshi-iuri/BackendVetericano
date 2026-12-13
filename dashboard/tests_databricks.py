@@ -13,6 +13,7 @@ from dashboard.api.views import (
 )
 from dashboard.services.databricks_service import (
     DatabricksConfigError,
+    DatabricksQueryError,
     _sql_str,
     ejecutar_sql_databricks,
     obtener_analitica_databricks,
@@ -350,6 +351,62 @@ class DatabricksServiceUnitTests(SimpleTestCase):
         DATABRICKS_HOST='https://dbc-demo.cloud.databricks.com',
         DATABRICKS_WAREHOUSE_ID='9a8bee4fea313631',
         DATABRICKS_TOKEN='tok-demo',
+    )
+    @patch('dashboard.services.databricks_service.requests.request')
+    def test_ejecutar_sql_http_400_warehouse_informa_causa_clara(self, mock_req):
+        resp_400 = MagicMock(status_code=400)
+        resp_400.json.return_value = {
+            'error_code': 'BAD_REQUEST',
+            'message': 'The request could not be processed by the warehouse.',
+        }
+        mock_req.return_value = resp_400
+
+        with self.assertRaises(DatabricksQueryError) as ctx:
+            ejecutar_sql_databricks('SELECT 1')
+        self.assertIn('HTTP 400', str(ctx.exception))
+        self.assertIn('SQL Warehouse', str(ctx.exception))
+
+    @override_settings(
+        DATABRICKS_ACTIVO=True,
+        DATABRICKS_HOST='https://dbc-demo.cloud.databricks.com',
+        DATABRICKS_WAREHOUSE_ID='9a8bee4fea313631',
+        DATABRICKS_TOKEN='tok-demo',
+    )
+    @patch('dashboard.services.databricks_service.extraer_resumen_operativo_supabase')
+    @patch('dashboard.services.databricks_service.ejecutar_sql_databricks')
+    def test_obtener_analitica_tabla_no_encontrada_usa_respaldo_supabase(self, mock_sql, mock_extraer):
+        mock_sql.side_effect = DatabricksQueryError('TABLE_OR_VIEW_NOT_FOUND')
+        mock_extraer.return_value = _resumen_supabase_mock()
+        res = obtener_analitica_databricks()
+        self.assertEqual(res['fuente'], 'supabase_fallback')
+        self.assertTrue(res['databricks_activo'])
+        self.assertTrue(res['configurado'])
+        self.assertFalse(res['sincronizado'])
+        self.assertEqual(res['kpis']['total_peticiones'], 18)
+        self.assertIn('Supabase', res['mensaje'])
+
+    @override_settings(
+        DATABRICKS_ACTIVO=True,
+        DATABRICKS_HOST='https://dbc-demo.cloud.databricks.com',
+        DATABRICKS_WAREHOUSE_ID='9a8bee4fea313631',
+        DATABRICKS_TOKEN='tok-demo',
+    )
+    @patch('dashboard.services.databricks_service.extraer_resumen_operativo_supabase')
+    @patch('dashboard.services.databricks_service.ejecutar_sql_databricks')
+    def test_obtener_analitica_fallo_warehouse_usa_respaldo_supabase(self, mock_sql, mock_extraer):
+        mock_sql.side_effect = DatabricksQueryError('Timeout conectando con warehouse')
+        mock_extraer.return_value = _resumen_supabase_mock()
+        res = obtener_analitica_databricks()
+        self.assertEqual(res['fuente'], 'supabase_fallback')
+        self.assertTrue(res['databricks_activo'])
+        self.assertEqual(res['kpis']['total_atenciones'], 8)
+        self.assertIn('proyecciones', res)
+
+    @override_settings(
+        DATABRICKS_ACTIVO=True,
+        DATABRICKS_HOST='https://dbc-demo.cloud.databricks.com',
+        DATABRICKS_WAREHOUSE_ID='9a8bee4fea313631',
+        DATABRICKS_TOKEN='tok-demo',
         DATABRICKS_CATALOG='workspace',
         DATABRICKS_SCHEMA='vetericano',
     )
@@ -415,6 +472,27 @@ class AnaliticaDatabricksApiTests(SimpleTestCase):
             tipo='Animal Herido',
             especie='Canino',
         )
+
+    @override_settings(DATABRICKS_ACTIVO=False, DATABRICKS_HOST='', DATABRICKS_WAREHOUSE_ID='', DATABRICKS_TOKEN='')
+    @patch('dashboard.services.databricks_service.extraer_resumen_operativo_supabase')
+    def test_despliegue_sin_databricks_resumen_200_y_sincronizar_fail_closed_503(self, mock_extraer):
+        mock_extraer.return_value = _resumen_supabase_mock()
+
+        req_res = self.factory.get('/api/dashboard/analitica/resumen/')
+        force_authenticate(req_res, user=_DummyUser(1, 1))
+        resp_res = self.resumen_view(req_res)
+        self.assertEqual(resp_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp_res.data['fuente'], 'supabase_fallback')
+        self.assertFalse(resp_res.data['databricks_activo'])
+        self.assertEqual(resp_res.data['kpis']['total_peticiones'], 18)
+
+        req_sync = self.factory.post('/api/dashboard/analitica/sincronizar/', {}, format='json')
+        force_authenticate(req_sync, user=_DummyUser(1, 1))
+        resp_sync = self.sync_view(req_sync)
+        self.assertEqual(resp_sync.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+        self.assertFalse(resp_sync.data['sincronizado'])
+        self.assertFalse(resp_sync.data['databricks_activo'])
+        self.assertIn('desactivada', resp_sync.data['detail'])
 
     @patch('dashboard.api.views.obtener_analitica_databricks', return_value={'fuente': 'databricks', 'sincronizado': True})
     @patch('dashboard.api.views.sincronizar_hacia_databricks', return_value={'sincronizado': True, 'tablas': {'snapshot_ejecutivo': 1}})

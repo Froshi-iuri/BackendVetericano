@@ -293,9 +293,6 @@ REST_FRAMEWORK = {
     'DEFAULT_THROTTLE_RATES': {
         'duplicados_ciudadano_rafaga': '10/min',
         'duplicados_ciudadano_sostenido': '60/hour',
-        'duplicados_ciudadano_miniatura': '30/min',
-        'duplicados_ciudadano_miniatura_sostenido': '180/hour',
-        'duplicados_ciudadano_moderacion': '30/min',
         'adopcion_solicitud': '10/min',
     },
 }
@@ -492,25 +489,6 @@ DUPLICADOS_CIUDADANO_FOTO_ACTIVA = _leer_env_bool(
     'DUPLICADOS_CIUDADANO_FOTO_ACTIVA',
     default=True,
 )
-DUPLICADOS_AUTO_HABILITAR_FOTOS_PETICIONARIO = _leer_env_bool(
-    'DUPLICADOS_AUTO_HABILITAR_FOTOS_PETICIONARIO',
-    default=False,
-)
-try:
-    DUPLICADOS_CIUDADANO_MINIATURA_TTL_SEGUNDOS = max(
-        30,
-        min(int(os.environ.get('DUPLICADOS_CIUDADANO_MINIATURA_TTL_SEGUNDOS', '300')), 900),
-    )
-except (TypeError, ValueError):
-    DUPLICADOS_CIUDADANO_MINIATURA_TTL_SEGUNDOS = 300
-DUPLICADOS_CIUDADANO_PUBLIC_BASE_URL = os.environ.get(
-    'DUPLICADOS_CIUDADANO_PUBLIC_BASE_URL',
-    '',
-).strip().rstrip('/')
-DUPLICADOS_MINIATURA_TOKEN_SECRET = os.environ.get(
-    'DUPLICADOS_MINIATURA_TOKEN_SECRET',
-    '',
-).strip()
 
 
 def _leer_env_float_rango(
@@ -799,6 +777,17 @@ DATABRICKS_TIMEOUT_SEGUNDOS = _leer_env_float_rango(
     max_val=120.0,
 )
 DATABRICKS_EMBED_URL = os.environ.get('DATABRICKS_EMBED_URL', '').strip()
+
+
+# ─── Integración Adopciones + n8n ────────────────────────────────────────────────────────
+ADOPCIONES_N8N_ACTIVO = _leer_env_bool('ADOPCIONES_N8N_ACTIVO', default=False)
+ADOPCIONES_N8N_WEBHOOK_URL = os.environ.get('ADOPCIONES_N8N_WEBHOOK_URL', '').strip()
+ADOPCIONES_N8N_TIMEOUT_SEGUNDOS = _leer_env_float_rango(
+    'ADOPCIONES_N8N_TIMEOUT_SEGUNDOS',
+    default=5,
+    min_val=0.5,
+    max_val=30.0,
+)
 
 
 

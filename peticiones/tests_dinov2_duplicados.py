@@ -527,16 +527,16 @@ class Dinov2EndpointCiudadanoYJuridicoTests(SimpleTestCase):
         self.juridico = _DummyUser(20, 2)
 
     @override_settings(DUPLICADOS_IA_DINOV2_ACTIVA=True, DUPLICADOS_CIUDADANO_FOTO_ACTIVA=True)
-    @patch('peticiones.services.duplicados_ciudadano_service.obtener_urls_autorizadas')
+    @patch('peticiones.services.duplicados_ciudadano_service.obtener_urls_revocadas')
     @patch('peticiones.services.duplicados_ciudadano_service.detectar_duplicados_desde_solicitud')
-    def test_ciudadano_endpoint_devuelve_metricas_visuales_gps_y_solo_foto_autorizada(
+    def test_ciudadano_endpoint_devuelve_metricas_visuales_gps_y_foto_automatica_sin_revocadas(
         self,
         mock_detector,
-        mock_autorizadas,
+        mock_revocadas,
     ):
-        url_aut = 'https://res.cloudinary.com/demo/image/upload/v1/autorizada.jpg'
-        url_priv = 'https://res.cloudinary.com/demo/image/upload/v1/privada.jpg'
-        mock_autorizadas.return_value = {10: {url_aut}}
+        url_auto = 'https://res.cloudinary.com/demo/image/upload/v1/sin_consent_individual.jpg'
+        url_rev = 'https://res.cloudinary.com/demo/image/upload/v1/revocada.jpg'
+        mock_revocadas.return_value = {11: {url_rev}}
         mock_detector.return_value = {
             'advertencia_duplicado': True,
             'posible_duplicado': True,
@@ -557,8 +557,8 @@ class Dinov2EndpointCiudadanoYJuridicoTests(SimpleTestCase):
                     'es_certeza_identidad': False,
                     'tipo_metrica_visual': dinov2_service.TIPO_METRICA_VISUAL,
                     'advertencia_metrica_visual': dinov2_service.ADVERTENCIA_METRICA_VISUAL_DEFAULT,
-                    'foto': url_aut,
-                    'fotos': [url_aut],
+                    'foto': url_auto,
+                    'fotos': [url_auto],
                 },
                 {
                     'id_peticion': 11,
@@ -575,13 +575,13 @@ class Dinov2EndpointCiudadanoYJuridicoTests(SimpleTestCase):
                     'es_certeza_identidad': False,
                     'tipo_metrica_visual': dinov2_service.TIPO_METRICA_VISUAL,
                     'advertencia_metrica_visual': dinov2_service.ADVERTENCIA_METRICA_VISUAL_DEFAULT,
-                    'foto': url_priv,
-                    'fotos': [url_priv],
+                    'foto': url_rev,
+                    'fotos': [url_rev],
                 },
                 {
                     'id_peticion': 12,
                     'numero_radicado': 'PET-SECRETO-12',
-                    'descripcion': 'Solo GPS sin coincidencia visual debe filtrarse',
+                    'descripcion': 'Solo GPS sin fotografia disponible',
                     'coincidencia_texto': True,
                     'similitud_texto': 0.90,
                     'coincidencia_gps': True,
@@ -591,8 +591,8 @@ class Dinov2EndpointCiudadanoYJuridicoTests(SimpleTestCase):
                     'porcentaje_similitud_visual': 23.0,
                     'metodo_imagen': 'dinov2_small',
                     'es_certeza_identidad': False,
-                    'foto': url_aut,
-                    'fotos': [url_aut],
+                    'foto': None,
+                    'fotos': [],
                 },
             ],
         }
@@ -616,21 +616,9 @@ class Dinov2EndpointCiudadanoYJuridicoTests(SimpleTestCase):
         self.assertEqual(c0['porcentaje_similitud_visual'], 91.0)
         self.assertEqual(c0['similitud_visual'], 'alta')
         self.assertFalse(c0['es_certeza_identidad'])
-        self.assertTrue(c0['foto'].startswith('http://testserver/api/peticiones/duplicados/miniatura/?t='))
-        self.assertNotIn('res.cloudinary.com', c0['foto'])
-        self.assertNotIn('autorizada.jpg', c0['foto'])
+        self.assertIn('e_blur_faces/', c0['foto'])
+        self.assertIn('c_limit,w_1280,h_1280', c0['foto'])
         self.assertTrue(c0['tiene_fotografia'])
-
-        from urllib.parse import parse_qs, urlparse
-        from peticiones.services.duplicados_ciudadano_service import (
-            _hash_url_miniatura,
-            decodificar_token_miniatura_ciudadano,
-        )
-        token = parse_qs(urlparse(c0['foto']).query)['t'][0]
-        datos_tok = decodificar_token_miniatura_ciudadano(token)
-        self.assertEqual(datos_tok['p'], 10)
-        self.assertEqual(datos_tok['h'], _hash_url_miniatura(url_aut))
-        self.assertEqual(datos_tok['u'], self.ciudadano.id_usuario)
 
         self.assertEqual(c1['cercania'], 'cerca')
         self.assertEqual(c1['porcentaje_similitud_visual'], 50.65)
@@ -649,16 +637,16 @@ class Dinov2EndpointCiudadanoYJuridicoTests(SimpleTestCase):
             self.assertNotIn(campo_privado, c1)
 
     @override_settings(DUPLICADOS_IA_DINOV2_ACTIVA=True, DUPLICADOS_CIUDADANO_FOTO_ACTIVA=True)
-    @patch('peticiones.services.duplicados_ciudadano_service.obtener_urls_autorizadas')
+    @patch('peticiones.services.duplicados_ciudadano_service.obtener_urls_revocadas')
     @patch('peticiones.services.duplicados_ciudadano_service.detectar_duplicados_desde_solicitud')
-    def test_ciudadano_dinov2_prioriza_candidato_con_foto_autorizada_en_mismo_nivel(
+    def test_ciudadano_dinov2_prioriza_candidato_con_foto_disponible_en_mismo_nivel(
         self,
         mock_detector,
-        mock_autorizadas,
+        mock_revocadas,
     ):
-        url_aut = 'https://res.cloudinary.com/demo/image/upload/v1/autorizada_b.jpg'
-        url_no_aut = 'https://res.cloudinary.com/demo/image/upload/v1/no_autorizada_a.jpg'
-        mock_autorizadas.return_value = {20: {url_aut}}
+        url_auto = 'https://res.cloudinary.com/demo/image/upload/v1/disponible_b.jpg'
+        url_rev = 'https://res.cloudinary.com/demo/image/upload/v1/revocada_a.jpg'
+        mock_revocadas.return_value = {10: {url_rev}}
         mock_detector.return_value = {
             'advertencia_duplicado': True,
             'posible_duplicado': True,
@@ -673,8 +661,8 @@ class Dinov2EndpointCiudadanoYJuridicoTests(SimpleTestCase):
                     'similitud_imagen': 0.88,
                     'porcentaje_similitud_visual': 88.0,
                     'metodo_imagen': 'dinov2_small',
-                    'foto': url_no_aut,
-                    'fotos': [url_no_aut],
+                    'foto': url_rev,
+                    'fotos': [url_rev],
                 },
                 {
                     'id_peticion': 20,
@@ -685,8 +673,8 @@ class Dinov2EndpointCiudadanoYJuridicoTests(SimpleTestCase):
                     'similitud_imagen': 0.84,
                     'porcentaje_similitud_visual': 84.0,
                     'metodo_imagen': 'dinov2_small',
-                    'foto': url_aut,
-                    'fotos': [url_aut],
+                    'foto': url_auto,
+                    'fotos': [url_auto],
                 },
             ],
         }
@@ -708,8 +696,7 @@ class Dinov2EndpointCiudadanoYJuridicoTests(SimpleTestCase):
         c0, c1 = response.data['posibles_duplicados']
         self.assertTrue(c0['tiene_fotografia'])
         self.assertEqual(c0['porcentaje_similitud_visual'], 84.0)
-        self.assertTrue(c0['foto'].startswith('http://testserver/api/peticiones/duplicados/miniatura/?t='))
-        self.assertNotIn('res.cloudinary.com', c0['foto'])
+        self.assertIn('e_blur_faces/', c0['foto'])
         self.assertFalse(c1['tiene_fotografia'])
         self.assertIsNone(c1['foto'])
 
