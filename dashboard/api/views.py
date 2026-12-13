@@ -7,6 +7,7 @@ from rest_framework.views import APIView
 from dashboard.services.databricks_service import (
     DatabricksConfigError,
     DatabricksQueryError,
+    DatabricksWarehouseStartingError,
     obtener_analitica_databricks,
     sincronizar_hacia_databricks,
 )
@@ -68,6 +69,16 @@ class AnaliticaDatabricksResumenView(APIView):
             datos = obtener_analitica_databricks(forzar_refresco=forzar, **filtros_kwargs)
         except DatabricksConfigError as exc:
             return Response({'detail': str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        except DatabricksWarehouseStartingError as exc:
+            return Response(
+                {
+                    'detail': str(exc),
+                    'sincronizado': False,
+                    'warehouse_iniciando': True,
+                    'reintentar_en_segundos': 20,
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
         except DatabricksQueryError as exc:
             return Response({'detail': str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
         return Response(datos, status=status.HTTP_200_OK)
@@ -100,6 +111,18 @@ class AnaliticaDatabricksSincronizarView(APIView):
                 {
                     'detail': str(exc),
                     'sincronizado': False,
+                    'databricks_activo': databricks_activo,
+                    'configurado': configurado,
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        except DatabricksWarehouseStartingError as exc:
+            return Response(
+                {
+                    'detail': str(exc),
+                    'sincronizado': False,
+                    'warehouse_iniciando': True,
+                    'reintentar_en_segundos': 20,
                     'databricks_activo': databricks_activo,
                     'configurado': configurado,
                 },

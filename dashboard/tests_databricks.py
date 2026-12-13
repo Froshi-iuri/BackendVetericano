@@ -14,6 +14,7 @@ from dashboard.api.views import (
 from dashboard.services.databricks_service import (
     DatabricksConfigError,
     DatabricksQueryError,
+    DatabricksWarehouseStartingError,
     _sql_str,
     ejecutar_sql_databricks,
     obtener_analitica_databricks,
@@ -338,13 +339,55 @@ class DatabricksServiceUnitTests(SimpleTestCase):
         self.assertIn('workspace.vetericano', primera['origen_consulta'])
         self.assertTrue(primera['sincronizado'])
         self.assertFalse(primera['desde_cache'])
+        self.assertFalse(primera['warehouse_iniciando'])
         self.assertEqual(primera['kpis']['total_peticiones'], 139)
+        self.assertEqual(primera['kpis']['stock_bodega_unidades'], 88)
+        self.assertEqual(primera['kpis']['stock_kit_unidades'], 9)
+        self.assertEqual(primera['kpis']['peticiones_ventana'], 84)
         self.assertEqual(primera['proyecciones']['demanda_peticiones']['total_proyectado_periodo'], 5)
         self.assertEqual(primera['proyecciones']['inventario_cobertura'][0]['riesgo_stock'], 'ALERTA')
 
         segunda = obtener_analitica_databricks()
         self.assertTrue(segunda['desde_cache'])
         self.assertEqual(mock_snap.call_count, 1)
+
+    @override_settings(
+        DATABRICKS_ACTIVO=True,
+        DATABRICKS_HOST='https://dbc-demo.cloud.databricks.com',
+        DATABRICKS_WAREHOUSE_ID='9a8bee4fea313631',
+        DATABRICKS_TOKEN='tok-demo',
+    )
+    @patch('dashboard.services.databricks_service.requests.request')
+    def test_ejecutar_sql_detecta_warehouse_despertando(self, mock_req):
+        resp_503 = MagicMock(status_code=503)
+        resp_503.json.return_value = {'message': 'Warehouse is starting, temporarily unavailable'}
+        resp_wh = MagicMock(status_code=200)
+        resp_wh.json.return_value = {'state': 'STARTING', 'name': 'Serverless Starter Warehouse'}
+        mock_req.side_effect = [resp_503, resp_wh]
+
+        with self.assertRaises(DatabricksWarehouseStartingError) as ctx:
+            ejecutar_sql_databricks('SELECT 1')
+        self.assertIn('despertando', str(ctx.exception))
+
+    @override_settings(
+        DATABRICKS_ACTIVO=True,
+        DATABRICKS_HOST='https://dbc-demo.cloud.databricks.com',
+        DATABRICKS_WAREHOUSE_ID='9a8bee4fea313631',
+        DATABRICKS_TOKEN='tok-demo',
+    )
+    @patch('dashboard.services.databricks_service.extraer_resumen_operativo_supabase')
+    @patch('dashboard.services.databricks_service.ejecutar_sql_databricks')
+    def test_obtener_analitica_warehouse_despertando_usa_respaldo_amigable(self, mock_sql, mock_extraer):
+        mock_sql.side_effect = DatabricksWarehouseStartingError('Warehouse iniciando')
+        mock_extraer.return_value = _resumen_supabase_mock()
+        res = obtener_analitica_databricks()
+        self.assertEqual(res['fuente'], 'supabase_fallback')
+        self.assertTrue(res['warehouse_iniciando'])
+        self.assertIn('despertando', res['mensaje'])
+        self.assertEqual(res['catalogos_filtro']['tipos_peticion'], ['Animal Herido', 'Maltrato animal'])
+        self.assertEqual(res['catalogos_filtro']['especies'], ['Canino'])
+        self.assertEqual(res['kpis']['stock_bodega_unidades'], 90)
+        self.assertEqual(res['kpis']['stock_kit_unidades'], 30)
 
     @override_settings(
         DATABRICKS_ACTIVO=True,
@@ -504,3 +547,22 @@ class AnaliticaDatabricksApiTests(SimpleTestCase):
         self.assertTrue(resp.data['sincronizacion']['sincronizado'])
         mock_sync.assert_called_once()
         mock_obtener.assert_called_once_with(forzar_refresco=True)
+
+    @override_settings(
+        DATABRICKS_ACTIVO=True,
+        DATABRICKS_HOST='https://dbc-demo.cloud.databricks.com',
+        DATABRICKS_WAREHOUSE_ID='9a8bee4fea313631',
+        DATABRICKS_TOKEN='tok-demo',
+    )
+    @patch(
+        'dashboard.api.views.sincronizar_hacia_databricks',
+        side_effect=DatabricksWarehouseStartingError('El SQL Warehouse de Databricks está despertando.'),
+    )
+    def test_sincronizar_devuelve_503_amigable_si_warehouse_despertando(self, _mock_sync):
+        req = self.factory.post('/api/dashboard/analitica/sincronizar/', {}, format='json')
+        force_authenticate(req, user=_DummyUser(1, 1))
+        resp = self.sync_view(req)
+        self.assertEqual(resp.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+        self.assertTrue(resp.data['warehouse_iniciando'])
+        self.assertEqual(resp.data['reintentar_en_segundos'], 20)
+        self.assertFalse(resp.data['sincronizado'])

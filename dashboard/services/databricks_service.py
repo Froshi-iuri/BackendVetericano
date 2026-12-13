@@ -51,6 +51,10 @@ class DatabricksQueryError(RuntimeError):
     """Error al ejecutar o consultar sentencias SQL en Databricks."""
 
 
+class DatabricksWarehouseStartingError(DatabricksQueryError):
+    """El SQL Warehouse de Databricks está despertando o iniciando (cold start)."""
+
+
 @dataclass(frozen=True)
 class DatabricksConfig:
     activo: bool
@@ -262,22 +266,78 @@ def _parsear_resultado_statement(payload: Dict[str, Any]) -> List[Dict[str, Any]
     return filas
 
 
+def _mensaje_es_warehouse_iniciando(texto: str) -> bool:
+    low = (texto or '').lower()
+    indicadores = (
+        'starting',
+        'warehouse is not running',
+        'temporarily unavailable',
+        'could not be processed by the warehouse',
+        'resource_exhausted',
+        'queued',
+    )
+    return any(tok in low for tok in indicadores)
+
+
+def obtener_estado_warehouse_databricks(cfg: DatabricksConfig) -> Dict[str, Any]:
+    """Consulta de forma segura el estado actual del SQL Warehouse (RUNNING, STARTING, STOPPED, etc.)."""
+    if not cfg.host or not cfg.warehouse_id or not cfg.token:
+        return {}
+    headers = {'Authorization': f'Bearer {cfg.token}'}
+    try:
+        resp = requests.request(
+            'GET',
+            f'{cfg.host}/api/2.0/sql/warehouses/{cfg.warehouse_id}',
+            headers=headers,
+            timeout=min(8.0, cfg.timeout),
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            if isinstance(data, dict) and 'state' in data:
+                return {
+                    'state': str(data.get('state') or '').upper(),
+                    'name': str(data.get('name') or ''),
+                    'health': data.get('health') or {},
+                }
+    except (requests.RequestException, ValueError):
+        pass
+    return {}
+
+
+def _solicitar_arranque_warehouse(cfg: DatabricksConfig) -> None:
+    """Solicita el encendido del SQL Warehouse si está detenido (best-effort)."""
+    if not cfg.host or not cfg.warehouse_id or not cfg.token:
+        return
+    try:
+        requests.request(
+            'POST',
+            f'{cfg.host}/api/2.0/sql/warehouses/{cfg.warehouse_id}/start',
+            headers={'Authorization': f'Bearer {cfg.token}'},
+            timeout=min(8.0, cfg.timeout),
+        )
+    except requests.RequestException:
+        pass
+
+
 def ejecutar_sql_databricks(
     statement: str,
     *,
     config: Optional[DatabricksConfig] = None,
+    timeout_override: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     """
     Ejecuta una sentencia SQL en Databricks SQL Warehouse mediante la
     SQL Statement Execution API (/api/2.0/sql/statements) sin exponer credenciales.
+    Maneja de forma amigable el arranque en frío (cold start) del SQL Warehouse.
     """
     cfg = config or obtener_config_databricks(exigir_activo=True)
+    timeout_efectivo = max(5.0, min(120.0, float(timeout_override or cfg.timeout)))
     headers = {
         'Authorization': f'Bearer {cfg.token}',
         'Content-Type': 'application/json',
     }
     url_base = f'{cfg.host}/api/2.0/sql/statements'
-    wait_sec = max(5, min(50, int(cfg.timeout)))
+    wait_sec = max(5, min(50, int(timeout_efectivo)))
     cuerpo = {
         'warehouse_id': cfg.warehouse_id,
         'statement': statement,
@@ -287,13 +347,14 @@ def ejecutar_sql_databricks(
         'format': 'JSON_ARRAY',
     }
 
+    inicio = time.monotonic()
     try:
         resp = requests.request(
             'POST',
             url_base,
             json=cuerpo,
             headers=headers,
-            timeout=cfg.timeout + 5.0,
+            timeout=timeout_efectivo + 5.0,
         )
     except requests.RequestException as exc:
         raise DatabricksQueryError(
@@ -307,25 +368,45 @@ def ejecutar_sql_databricks(
             detalle = str(err_json.get('message') or err_json.get('error_code') or '')
         except ValueError:
             detalle = f'HTTP {resp.status_code}'
-        nota = ''
-        if resp.status_code == 400 and 'could not be processed by the warehouse' in detalle.lower():
+
+        if resp.status_code in (400, 429, 503) and _mensaje_es_warehouse_iniciando(detalle):
+            info_wh = obtener_estado_warehouse_databricks(cfg)
+            estado_wh = info_wh.get('state', '')
+            if estado_wh == 'STOPPED':
+                _solicitar_arranque_warehouse(cfg)
+                estado_wh = 'STARTING'
+            if estado_wh in ('STARTING', 'STOPPED') or resp.status_code in (429, 503):
+                raise DatabricksWarehouseStartingError(
+                    f'El SQL Warehouse de Databricks está despertando (HTTP {resp.status_code}; '
+                    f'estado: {estado_wh or "STARTING"}). Intenta nuevamente en ~20 segundos.'
+                )
             nota = (
                 ' (El SQL Warehouse de Databricks está detenido, inactivo o con cómputo '
                 'bloqueado en el workspace; verifica su estado en Databricks).'
             )
+            raise DatabricksQueryError(
+                f'Databricks rechazó la consulta (HTTP {resp.status_code}): {detalle[:240]}{nota}'
+            )
+
         raise DatabricksQueryError(
-            f'Databricks rechazó la consulta (HTTP {resp.status_code}): {detalle[:240]}{nota}'
+            f'Databricks rechazó la consulta (HTTP {resp.status_code}): {detalle[:240]}'
         )
 
     data = resp.json()
     statement_id = data.get('statement_id')
     estado = ((data.get('status') or {}).get('state') or '').upper()
-    inicio = time.monotonic()
 
     while estado in ('PENDING', 'RUNNING'):
         if not statement_id:
             raise DatabricksQueryError('Databricks no devolvió statement_id para seguimiento.')
-        if (time.monotonic() - inicio) > cfg.timeout:
+        if (time.monotonic() - inicio) > timeout_efectivo:
+            info_wh = obtener_estado_warehouse_databricks(cfg)
+            estado_wh = info_wh.get('state', '')
+            if estado_wh in ('STARTING', 'STOPPED') or estado == 'PENDING':
+                raise DatabricksWarehouseStartingError(
+                    'El SQL Warehouse de Databricks está despertando y aún inicia cómputo '
+                    f'(estado: {estado_wh or estado}). Intenta nuevamente en unos segundos.'
+                )
             raise DatabricksQueryError(
                 'La consulta en Databricks excedió el tiempo máximo de espera configurado.'
             )
@@ -335,7 +416,7 @@ def ejecutar_sql_databricks(
                 'GET',
                 f'{url_base}/{statement_id}',
                 headers=headers,
-                timeout=cfg.timeout,
+                timeout=timeout_efectivo,
             )
         except requests.RequestException as exc:
             raise DatabricksQueryError(
@@ -351,6 +432,10 @@ def ejecutar_sql_databricks(
     if estado != 'SUCCEEDED':
         err_info = (data.get('status') or {}).get('error') or {}
         err_msg = str(err_info.get('message') or estado or 'UNKNOWN_ERROR')
+        if _mensaje_es_warehouse_iniciando(err_msg):
+            raise DatabricksWarehouseStartingError(
+                f'El SQL Warehouse de Databricks está despertando ({estado}). Reintenta en unos segundos.'
+            )
         raise DatabricksQueryError(f'Sentencia Databricks en estado {estado}: {err_msg[:260]}')
 
     return _parsear_resultado_statement(data)
@@ -1006,7 +1091,11 @@ def sincronizar_hacia_databricks() -> Dict[str, Any]:
     datos = extraer_resumen_operativo_supabase()
     ns = f"{cfg.catalog}.{cfg.schema}"
 
-    ejecutar_sql_databricks(f"CREATE SCHEMA IF NOT EXISTS {ns}", config=cfg)
+    ejecutar_sql_databricks(
+        f"CREATE SCHEMA IF NOT EXISTS {ns}",
+        config=cfg,
+        timeout_override=max(cfg.timeout, 75.0),
+    )
 
     snap = datos['snapshot_ejecutivo']
     especificaciones: List[Tuple[str, str, str, Tuple[str, ...], List[str]]] = [
@@ -1357,6 +1446,7 @@ def _respuesta_vacia_databricks(
     filtros: Dict[str, Any],
     fuente: str = 'supabase_fallback',
     latencia_ms: int = 0,
+    warehouse_iniciando: bool = False,
 ) -> Dict[str, Any]:
     activo = bool(cfg.activo) if cfg is not None else bool(getattr(settings, 'DATABRICKS_ACTIVO', False))
     configurado = bool(cfg and cfg.host and cfg.warehouse_id and cfg.token)
@@ -1370,6 +1460,7 @@ def _respuesta_vacia_databricks(
         'activo': activo,
         'sincronizado': False,
         'desde_cache': False,
+        'warehouse_iniciando': warehouse_iniciando,
         'latencia_ms': latencia_ms,
         'mensaje': mensaje,
         'warehouse_id': cfg.warehouse_id if cfg else '',
@@ -1388,16 +1479,30 @@ def _respuesta_vacia_databricks(
             'peticiones_pendientes': 0,
             'alertas_duplicados_pendientes': 0,
             'tasa_resolucion_pct': 0.0,
+            'peticiones_ventana': 0,
+            'peticiones_vigentes_ventana': 0,
+            'casos_atendidos_ventana': 0,
+            'peticiones_pendientes_ventana': 0,
             'total_atenciones': 0,
             'total_consultas_clinicas': 0,
             'total_animales_activos': 0,
             'total_esterilizados': 0,
+            'animales_filtrados': 0,
+            'esterilizados_filtrados': 0,
+            'disponibles_adopcion_filtrados': 0,
             'publicaciones_adopcion_activas': 0,
             'solicitudes_adopcion_pendientes': 0,
             'sedes_activas': 0,
             'lotes_vencidos': 0,
             'lotes_proximos_vencer': 0,
             'stock_total_unidades': 0,
+            'stock_bodega_unidades': 0,
+            'stock_kit_unidades': 0,
+            'total_insumos_monitoreados': 0,
+            'insumos_agotados': 0,
+            'insumos_en_alerta': 0,
+            'consumo_total_periodo': 0,
+            'rotacion_kit_periodo': 0,
         },
         'peticiones_por_estado': [],
         'peticiones_por_tipo': [],
@@ -1429,8 +1534,15 @@ def _respuesta_vacia_databricks(
                 'meta_esterilizacion_pct': _META_ESTERILIZACION_PCT,
                 'esterilizacion_por_especie': [],
                 'tendencia_consultas': [],
+                'consultas_por_especie': [],
             },
             'inventario_cobertura': [],
+            'inventario_movimientos': {
+                'consumo_clinica': 0,
+                'retiro_gestor': 0,
+                'asignado_kit': 0,
+                'comprado': 0,
+            },
             'analisis_territorial': [],
         },
     }
@@ -1507,6 +1619,7 @@ def _formatear_respaldo_supabase(
     mensaje: str,
     filtros: Dict[str, Any],
     t0: Optional[float] = None,
+    warehouse_iniciando: bool = False,
 ) -> Dict[str, Any]:
     """
     Construye la respuesta analítica completa usando los agregados directos de Supabase
@@ -1523,6 +1636,7 @@ def _formatear_respaldo_supabase(
             filtros=filtros,
             fuente='supabase_fallback',
             latencia_ms=int((time.monotonic() - inicio) * 1000),
+            warehouse_iniciando=warehouse_iniciando,
         )
 
     snap = datos['snapshot_ejecutivo']
@@ -1531,7 +1645,10 @@ def _formatear_respaldo_supabase(
     fecha_limite = hoy - timedelta(days=filtros['dias'] - 1)
 
     tipos_disponibles = sorted({str(r['tipo']) for r in datos['peticiones_diario'] if r.get('tipo')})
-    especies_disponibles = sorted({str(r['especie']) for r in datos['animales_especie'] if r.get('especie')})
+    especies_disponibles = sorted(
+        {str(r['especie']) for r in datos['animales_especie'] if r.get('especie')}
+        | {str(r['especie']) for r in datos['consultas_diario'] if r.get('especie')}
+    )
 
     peticiones_filtradas = [
         r for r in datos['peticiones_diario']
@@ -1616,8 +1733,23 @@ def _formatear_respaldo_supabase(
         and (not filtros['especie'] or r['especie'].lower() == filtros['especie'].lower())
     ]
     consultas_por_dia: Dict[date, int] = {}
+    consultas_esp_map: Dict[str, Dict[str, int]] = {}
     for r in consultas_filtradas:
-        consultas_por_dia[r['fecha']] = consultas_por_dia.get(r['fecha'], 0) + int(r['total_consultas'] or 0)
+        tot_c = int(r['total_consultas'] or 0)
+        esp_c = str(r.get('especie') or 'Sin especie')
+        consultas_por_dia[r['fecha']] = consultas_por_dia.get(r['fecha'], 0) + tot_c
+        acc_c = consultas_esp_map.setdefault(
+            esp_c,
+            {'especie': esp_c, 'total_consultas': 0, 'ingresos_cba': 0, 'animales_unicos': 0},
+        )
+        acc_c['total_consultas'] += tot_c
+        if r.get('ingresa_cba'):
+            acc_c['ingresos_cba'] += tot_c
+        acc_c['animales_unicos'] += int(r.get('animales_unicos') or 0)
+    consultas_por_especie = sorted(
+        consultas_esp_map.values(),
+        key=lambda x: (-x['total_consultas'], x['especie']),
+    )
     tendencia_consultas = [
         {'fecha': k.isoformat(), 'total_consultas': consultas_por_dia[k]}
         for k in sorted(consultas_por_dia.keys())
@@ -1673,12 +1805,21 @@ def _formatear_respaldo_supabase(
 
     # Inventario y cobertura farmacéutica
     consumo_por_med: Dict[int, Dict[str, int]] = {}
+    inv_mov_resumen = {'consumo_clinica': 0, 'retiro_gestor': 0, 'asignado_kit': 0, 'comprado': 0}
     for c in datos['inventario_consumo_diario']:
         if c['fecha'] < fecha_limite:
             continue
+        cons_cli = int(c.get('unidades_consumidas_clinica') or 0)
+        ret_gest = int(c.get('unidades_retiradas_gestor') or 0)
+        asig_kit = int(c.get('unidades_asignadas_kit') or 0)
+        comp = int(c.get('unidades_compradas') or 0)
+        inv_mov_resumen['consumo_clinica'] += cons_cli
+        inv_mov_resumen['retiro_gestor'] += ret_gest
+        inv_mov_resumen['asignado_kit'] += asig_kit
+        inv_mov_resumen['comprado'] += comp
         acc = consumo_por_med.setdefault(c['id_medicamento'], {'consumo_neto': 0, 'asignado_kit': 0})
-        acc['consumo_neto'] += int(c['unidades_consumidas_clinica'] or 0) + int(c['unidades_retiradas_gestor'] or 0)
-        acc['asignado_kit'] += int(c['unidades_asignadas_kit'] or 0)
+        acc['consumo_neto'] += cons_cli + ret_gest
+        acc['asignado_kit'] += asig_kit
 
     inventario_cobertura = []
     for st in datos['inventario_medicamentos_stock']:
@@ -1792,6 +1933,19 @@ def _formatear_respaldo_supabase(
         else 0.0
     )
     tasa_ventana_pct = round((atendidas_fil / vigentes_fil) * 100.0, 1) if vigentes_fil > 0 else tasa_global_pct
+    peticiones_ventana = sum(int(r.get('total') or 0) for r in peticiones_filtradas)
+    peticiones_pendientes_ventana = max(0, vigentes_fil - atendidas_fil)
+    disponibles_adopcion_fil = sum(int(r.get('disponibles_adopcion') or 0) for r in animales_especie_fil)
+    stock_bodega_tot = sum(int(i.get('stock_bodega') or 0) for i in inventario_cobertura)
+    stock_kit_tot = sum(int(i.get('stock_kit') or 0) for i in inventario_cobertura)
+    stock_tot_calc = sum(int(i.get('stock_total') or 0) for i in inventario_cobertura)
+    insumos_agotados = sum(1 for i in inventario_cobertura if i.get('riesgo_stock') == 'AGOTADO')
+    insumos_en_alerta = sum(
+        1 for i in inventario_cobertura
+        if i.get('riesgo_stock') in ('AGOTADO', 'VENCIDO', 'CRITICO', 'ALERTA')
+    )
+    consumo_tot_periodo = sum(int(i.get('consumo_periodo') or 0) for i in inventario_cobertura)
+    rotacion_kit_tot = sum(int(i.get('rotacion_kit_periodo') or 0) for i in inventario_cobertura)
 
     resultado = {
         'fuente': 'supabase_fallback',
@@ -1801,6 +1955,7 @@ def _formatear_respaldo_supabase(
         'activo': activo,
         'sincronizado': False,
         'desde_cache': False,
+        'warehouse_iniciando': warehouse_iniciando,
         'latencia_ms': int((time.monotonic() - inicio) * 1000),
         'mensaje': mensaje,
         'warehouse_id': cfg.warehouse_id if cfg else '',
@@ -1822,16 +1977,30 @@ def _formatear_respaldo_supabase(
             'peticiones_pendientes': int(snap.get('peticiones_pendientes') or 0),
             'alertas_duplicados_pendientes': int(snap.get('alertas_duplicados_pendientes') or 0),
             'tasa_resolucion_pct': tasa_global_pct,
+            'peticiones_ventana': peticiones_ventana,
+            'peticiones_vigentes_ventana': vigentes_fil,
+            'casos_atendidos_ventana': atendidas_fil,
+            'peticiones_pendientes_ventana': peticiones_pendientes_ventana,
             'total_atenciones': int(snap.get('total_atenciones') or 0),
             'total_consultas_clinicas': int(snap.get('total_consultas_clinicas') or 0),
             'total_animales_activos': int(snap.get('total_animales_activos') or 0),
             'total_esterilizados': int(snap.get('total_esterilizados') or 0),
+            'animales_filtrados': tot_anim_fil,
+            'esterilizados_filtrados': tot_ester_fil,
+            'disponibles_adopcion_filtrados': disponibles_adopcion_fil,
             'publicaciones_adopcion_activas': int(snap.get('publicaciones_adopcion_activas') or 0),
             'solicitudes_adopcion_pendientes': int(snap.get('solicitudes_adopcion_pendientes') or 0),
             'sedes_activas': int(snap.get('sedes_activas') or 0),
             'lotes_vencidos': int(snap.get('lotes_vencidos') or 0),
             'lotes_proximos_vencer': int(snap.get('lotes_proximos_vencer') or 0),
-            'stock_total_unidades': int(snap.get('stock_total_unidades') or 0),
+            'stock_total_unidades': int(snap.get('stock_total_unidades') or stock_tot_calc),
+            'stock_bodega_unidades': stock_bodega_tot,
+            'stock_kit_unidades': stock_kit_tot,
+            'total_insumos_monitoreados': len(inventario_cobertura),
+            'insumos_agotados': insumos_agotados,
+            'insumos_en_alerta': insumos_en_alerta,
+            'consumo_total_periodo': consumo_tot_periodo,
+            'rotacion_kit_periodo': rotacion_kit_tot,
         },
         'peticiones_por_estado': peticiones_por_estado,
         'peticiones_por_tipo': peticiones_por_tipo,
@@ -1863,8 +2032,10 @@ def _formatear_respaldo_supabase(
                 'meta_esterilizacion_pct': _META_ESTERILIZACION_PCT,
                 'esterilizacion_por_especie': ester_por_especie,
                 'tendencia_consultas': tendencia_consultas,
+                'consultas_por_especie': consultas_por_especie,
             },
             'inventario_cobertura': inventario_cobertura,
+            'inventario_movimientos': inv_mov_resumen,
             'analisis_territorial': analisis_territorial,
         },
     }
@@ -1955,12 +2126,7 @@ def obtener_analitica_databricks(
 
     try:
         filas_snap = ejecutar_sql_databricks(
-            f"SELECT total_peticiones, peticiones_duplicadas, peticiones_vigentes, casos_atendidos, "
-            f"peticiones_pendientes, alertas_duplicados_pendientes, total_atenciones, total_consultas_clinicas, "
-            f"total_animales_activos, total_esterilizados, publicaciones_adopcion_activas, "
-            f"solicitudes_adopcion_pendientes, sedes_activas, lotes_vencidos, lotes_proximos_vencer, "
-            f"stock_total_unidades, CAST(fecha_corte_utc AS STRING) AS fecha_corte_utc "
-            f"FROM {ns}.snapshot_ejecutivo LIMIT 1",
+            f"SELECT * FROM {ns}.snapshot_ejecutivo LIMIT 1",
             config=cfg,
         )
         if not filas_snap:
@@ -2242,7 +2408,10 @@ def obtener_analitica_databricks(
                 f"SELECT CAST(fecha AS STRING) AS fecha, SUM(total) AS total FROM {ns}.peticiones_diario "
                 f"WHERE {where_pet} GROUP BY fecha ORDER BY fecha DESC LIMIT 30"
             ),
-            'tipos_catalogo': f"SELECT DISTINCT tipo FROM {ns}.peticiones_diario ORDER BY tipo ASC",
+            'tipos_catalogo': (
+                f"SELECT DISTINCT tipo FROM {ns}.peticiones_diario "
+                f"WHERE tipo IS NOT NULL AND TRIM(tipo) <> '' ORDER BY tipo ASC"
+            ),
             'atenciones_por_sede': (
                 f"SELECT sede, SUM(total_atenciones) AS total_atenciones, SUM(animales_unicos) AS animales_unicos "
                 f"FROM {ns}.atenciones_diario GROUP BY sede ORDER BY total_atenciones DESC"
@@ -2259,10 +2428,32 @@ def obtener_analitica_databricks(
                 f"SELECT especie, total_activos, esterilizados, disponibles_adopcion "
                 f"FROM {ns}.animales_especie WHERE 1=1{filtro_esp_sql} ORDER BY total_activos DESC"
             ),
-            'especies_catalogo': f"SELECT DISTINCT especie FROM {ns}.animales_especie ORDER BY especie ASC",
+            'especies_catalogo': (
+                f"SELECT DISTINCT especie FROM ("
+                f"SELECT especie FROM {ns}.animales_especie "
+                f"UNION SELECT especie FROM {ns}.consultas_diario"
+                f") t WHERE especie IS NOT NULL AND TRIM(especie) <> '' ORDER BY especie ASC"
+            ),
             'inventario_por_estado': (
                 f"SELECT estado_vencimiento, total_lotes, unidades_totales "
                 f"FROM {ns}.inventario_resumen ORDER BY estado_vencimiento"
+            ),
+            'consultas_por_especie': (
+                f"SELECT especie, SUM(total_consultas) AS total_consultas, "
+                f"SUM(CASE WHEN ingresa_cba THEN total_consultas ELSE 0 END) AS ingresos_cba, "
+                f"SUM(animales_unicos) AS animales_unicos "
+                f"FROM {ns}.consultas_diario "
+                f"WHERE {filtro_fecha_sql}{filtro_esp_sql} "
+                f"GROUP BY especie ORDER BY total_consultas DESC"
+            ),
+            'inventario_movimientos': (
+                f"SELECT "
+                f"COALESCE(SUM(unidades_consumidas_clinica), 0) AS consumo_clinica, "
+                f"COALESCE(SUM(unidades_retiradas_gestor), 0) AS retiro_gestor, "
+                f"COALESCE(SUM(unidades_asignadas_kit), 0) AS asignado_kit, "
+                f"COALESCE(SUM(unidades_compradas), 0) AS comprado "
+                f"FROM {ns}.inventario_consumo_diario "
+                f"WHERE {filtro_fecha_sql}"
             ),
             'demanda_serie': sql_demanda_serie,
             'demanda_por_tipo': sql_demanda_por_tipo,
@@ -2314,12 +2505,14 @@ def obtener_analitica_databricks(
 
         consultas_tendencia = res_sql['consultas_tendencia']
         consultas_periodo = sum(int(c.get('total_consultas') or 0) for c in consultas_tendencia)
+        consultas_por_especie = res_sql.get('consultas_por_especie') or []
         semanas_ventana = max(1.0, dias_n / 7.0)
 
         animales_por_especie = res_sql['animales_por_especie']
         ester_por_especie = []
         tot_anim_fil = sum(int(a.get('total_activos') or 0) for a in animales_por_especie)
         tot_ester_fil = sum(int(a.get('esterilizados') or 0) for a in animales_por_especie)
+        disponibles_adopcion_fil = sum(int(a.get('disponibles_adopcion') or 0) for a in animales_por_especie)
         for a in animales_por_especie:
             act = int(a.get('total_activos') or 0)
             est = int(a.get('esterilizados') or 0)
@@ -2334,6 +2527,37 @@ def obtener_analitica_databricks(
                 'disponibles_adopcion': int(a.get('disponibles_adopcion') or 0),
             })
 
+        inventario_cobertura = res_sql['inventario_cobertura']
+        stock_bodega_tot = sum(int(i.get('stock_bodega') or 0) for i in inventario_cobertura)
+        stock_kit_tot = sum(int(i.get('stock_kit') or 0) for i in inventario_cobertura)
+        stock_tot_calc = sum(int(i.get('stock_total') or 0) for i in inventario_cobertura)
+        insumos_agotados = sum(1 for i in inventario_cobertura if i.get('riesgo_stock') == 'AGOTADO')
+        insumos_en_alerta = sum(
+            1 for i in inventario_cobertura
+            if i.get('riesgo_stock') in ('AGOTADO', 'VENCIDO', 'CRITICO', 'ALERTA')
+        )
+        consumo_tot_periodo = sum(int(i.get('consumo_periodo') or 0) for i in inventario_cobertura)
+        rotacion_kit_tot = sum(int(i.get('rotacion_kit_periodo') or 0) for i in inventario_cobertura)
+        inv_mov_rows = res_sql.get('inventario_movimientos') or []
+        inv_mov_row = inv_mov_rows[0] if inv_mov_rows else {}
+        inv_mov_resumen = {
+            'consumo_clinica': int(inv_mov_row.get('consumo_clinica') or 0),
+            'retiro_gestor': int(inv_mov_row.get('retiro_gestor') or 0),
+            'asignado_kit': int(inv_mov_row.get('asignado_kit') or rotacion_kit_tot),
+            'comprado': int(inv_mov_row.get('comprado') or 0),
+        }
+        peticiones_ventana = sum(int(e.get('total') or 0) for e in res_sql['peticiones_por_estado'])
+        peticiones_pendientes_ventana = max(0, vigentes_ven - atendidas_ven)
+
+    except DatabricksWarehouseStartingError as exc:
+        logger.info('Databricks SQL Warehouse iniciando en consulta; usando respaldo Supabase: %s', exc)
+        return _formatear_respaldo_supabase(
+            cfg,
+            mensaje='El SQL Warehouse de Databricks está despertando (inicio en frío). Mientras termina de iniciar, mostramos datos reales en vivo desde Supabase; pulsa Actualizar en unos segundos.',
+            filtros=filtros,
+            t0=t0,
+            warehouse_iniciando=True,
+        )
     except DatabricksQueryError as exc:
         if _es_error_tabla_no_encontrada(exc):
             return _formatear_respaldo_supabase(
@@ -2359,6 +2583,7 @@ def obtener_analitica_databricks(
         'activo': True,
         'sincronizado': True,
         'desde_cache': False,
+        'warehouse_iniciando': False,
         'latencia_ms': int((time.monotonic() - t0) * 1000),
         'mensaje': f'Métricas y proyecciones SQL calculadas en Databricks ({ns}).',
         'warehouse_id': cfg.warehouse_id,
@@ -2380,16 +2605,30 @@ def obtener_analitica_databricks(
             'peticiones_pendientes': int(snap.get('peticiones_pendientes') or 0),
             'alertas_duplicados_pendientes': int(snap.get('alertas_duplicados_pendientes') or 0),
             'tasa_resolucion_pct': tasa_global_pct,
+            'peticiones_ventana': peticiones_ventana,
+            'peticiones_vigentes_ventana': vigentes_ven,
+            'casos_atendidos_ventana': atendidas_ven,
+            'peticiones_pendientes_ventana': peticiones_pendientes_ventana,
             'total_atenciones': int(snap.get('total_atenciones') or 0),
-            'total_consultas_clinicas': int(snap.get('total_consultas_clinicas') or 0),
+            'total_consultas_clinicas': int(snap.get('total_consultas_clinicas') or consultas_periodo),
             'total_animales_activos': int(snap.get('total_animales_activos') or 0),
-            'total_esterilizados': int(snap.get('total_esterilizados') or 0),
+            'total_esterilizados': int(snap.get('total_esterilizados') if snap.get('total_esterilizados') is not None else tot_ester_fil),
+            'animales_filtrados': tot_anim_fil,
+            'esterilizados_filtrados': tot_ester_fil,
+            'disponibles_adopcion_filtrados': disponibles_adopcion_fil,
             'publicaciones_adopcion_activas': int(snap.get('publicaciones_adopcion_activas') or 0),
             'solicitudes_adopcion_pendientes': int(snap.get('solicitudes_adopcion_pendientes') or 0),
             'sedes_activas': int(snap.get('sedes_activas') or 0),
             'lotes_vencidos': int(snap.get('lotes_vencidos') or 0),
             'lotes_proximos_vencer': int(snap.get('lotes_proximos_vencer') or 0),
-            'stock_total_unidades': int(snap.get('stock_total_unidades') or 0),
+            'stock_total_unidades': int(snap.get('stock_total_unidades') or stock_tot_calc),
+            'stock_bodega_unidades': stock_bodega_tot,
+            'stock_kit_unidades': stock_kit_tot,
+            'total_insumos_monitoreados': len(inventario_cobertura),
+            'insumos_agotados': insumos_agotados,
+            'insumos_en_alerta': insumos_en_alerta,
+            'consumo_total_periodo': consumo_tot_periodo,
+            'rotacion_kit_periodo': rotacion_kit_tot,
         },
         'peticiones_por_estado': res_sql['peticiones_por_estado'],
         'peticiones_por_tipo': res_sql['peticiones_por_tipo'],
@@ -2421,8 +2660,10 @@ def obtener_analitica_databricks(
                 'meta_esterilizacion_pct': _META_ESTERILIZACION_PCT,
                 'esterilizacion_por_especie': ester_por_especie,
                 'tendencia_consultas': consultas_tendencia,
+                'consultas_por_especie': consultas_por_especie,
             },
-            'inventario_cobertura': res_sql['inventario_cobertura'],
+            'inventario_cobertura': inventario_cobertura,
+            'inventario_movimientos': inv_mov_resumen,
             'analisis_territorial': res_sql['analisis_territorial'],
         },
     }
